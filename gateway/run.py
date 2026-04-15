@@ -10020,7 +10020,12 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                             # quick commands run in the gateway process which
                             # has all API keys in os.environ.
                             from tools.environments.local import _sanitize_subprocess_env
+                            from hermes_cli._subprocess_compat import _shell_quote
                             sanitized_env = _sanitize_subprocess_env(os.environ.copy())
+                            # Append user arguments to the command
+                            user_args = event.get_command_args().strip()
+                            if user_args:
+                                exec_cmd = f"{exec_cmd} {_shell_quote(user_args)}"
                             proc = await asyncio.create_subprocess_shell(
                                 exec_cmd,
                                 stdout=asyncio.subprocess.PIPE,

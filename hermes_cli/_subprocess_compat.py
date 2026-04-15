@@ -232,3 +232,37 @@ def windows_detach_popen_kwargs() -> dict:
     if IS_WINDOWS:
         return {"creationflags": windows_detach_flags()}
     return {"start_new_session": True}
+
+
+def _shell_quote(s: str) -> str:
+    """Shell-quote a string for ``shell=True`` subprocess calls, cross-platform.
+
+    On POSIX, delegates to :func:`shlex.quote` (single-quote wrapping).
+
+    On Windows, ``shlex.quote`` produces POSIX-style quoting that ``cmd.exe``
+    does not understand.  This uses :mod:`mslex` (a dedicated Microsoft-Shell
+    lexer) when available, and falls back to a minimal double-quote + caret
+    escape for characters that ``cmd.exe`` treats as special
+    (``& | < > ^ "``).
+
+    This is the correct quoting strategy for quick_commands, which are
+    documented as cross-platform and always executed with ``shell=True``.
+    """
+    import sys
+
+    if sys.platform != "win32":
+        import shlex
+
+        return shlex.quote(s)
+
+    # Windows: prefer mslex if installed
+    try:
+        import mslex
+
+        return mslex.quote(s)
+    except ImportError:
+        # Minimal fallback: wrap in double quotes and escape cmd.exe
+        # metacharacters with ^.
+        s = s.replace("^", "^^").replace("&", "^&").replace("|", "^|")
+        s = s.replace("<", "^<").replace(">", "^>").replace('"', '\\"')
+        return f'"{s}"'

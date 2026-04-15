@@ -11858,9 +11858,14 @@ def _(rid, params: dict) -> dict:
             # quick commands run in the TUI server process which
             # has all API keys in os.environ.
             from tools.environments.local import _sanitize_subprocess_env
+            from hermes_cli._subprocess_compat import _shell_quote
             sanitized_env = _sanitize_subprocess_env(os.environ.copy())
+            exec_cmd = qc.get("command", "")
+            # Append user arguments to the command
+            if exec_cmd and arg:
+                exec_cmd = f"{exec_cmd} {_shell_quote(arg)}"
             r = subprocess.run(
-                qc.get("command", ""),
+                exec_cmd,
                 shell=True,
                 capture_output=True,
                 text=True,
