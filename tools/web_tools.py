@@ -453,6 +453,21 @@ class _SpecialRouteBlocked(Exception):
         self.blocked_by_policy = blocked_by_policy
 
 
+class _SpecialRouteBlocked(Exception):
+    """Raised when a special URL route discovers a blocked redirected target."""
+
+    def __init__(
+        self,
+        url: str,
+        message: str,
+        blocked_by_policy: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(message)
+        self.url = url
+        self.message = message
+        self.blocked_by_policy = blocked_by_policy
+
+
 def _collapse_whitespace(value: str) -> str:
     return re.sub(r"[ 	\r\f\v]+", " ", value or "").strip()
 
@@ -1254,7 +1269,19 @@ async def web_extract_tool(
                 }
                 continue
 
-            special_result = _extract_special_url_result(url, format=format)
+            try:
+                special_result = _extract_special_url_result(url, format=format)
+            except _SpecialRouteBlocked as exc:
+                ordered_results[index] = {
+                    "url": exc.url,
+                    "title": "",
+                    "content": "",
+                    "raw_content": "",
+                    "error": exc.message,
+                }
+                if exc.blocked_by_policy:
+                    ordered_results[index]["blocked_by_policy"] = exc.blocked_by_policy
+                continue
             if special_result:
                 final_url = special_result.get("metadata", {}).get(
                     "sourceURL", special_result.get("url", url)
