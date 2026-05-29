@@ -453,21 +453,6 @@ class _SpecialRouteBlocked(Exception):
         self.blocked_by_policy = blocked_by_policy
 
 
-class _SpecialRouteBlocked(Exception):
-    """Raised when a special URL route discovers a blocked redirected target."""
-
-    def __init__(
-        self,
-        url: str,
-        message: str,
-        blocked_by_policy: Optional[Dict[str, Any]] = None,
-    ):
-        super().__init__(message)
-        self.url = url
-        self.message = message
-        self.blocked_by_policy = blocked_by_policy
-
-
 def _collapse_whitespace(value: str) -> str:
     return re.sub(r"[ 	\r\f\v]+", " ", value or "").strip()
 
@@ -988,10 +973,14 @@ def _ensure_web_plugins_loaded() -> None:
     the underlying discovery call is idempotent and cheap on subsequent
     invocations.
     """
+    global _web_plugins_loaded
+    if _web_plugins_loaded:
+        return
     try:
         from hermes_cli.plugins import _ensure_plugins_discovered
 
         _ensure_plugins_discovered()
+        _web_plugins_loaded = True
     except Exception as exc:  # noqa: BLE001
         # Warning, not debug: if a plugin import is genuinely broken the
         # user otherwise hits the misleading "No web extract provider
@@ -1228,7 +1217,9 @@ async def web_extract_tool(
         for index, url in zip(normalized_indices, normalized_urls):
             if not await async_is_safe_url(url):
                 ssrf_blocked[index] = {
-                    "url": url, "title": "", "content": "",
+                    "url": url,
+                    "title": "",
+                    "content": "",
                     "error": "Blocked: URL targets a private or internal network address",
                 }
             else:
@@ -1270,7 +1261,9 @@ async def web_extract_tool(
                 continue
 
             try:
-                special_result = _extract_special_url_result(url, format=format)
+                special_result = await asyncio.to_thread(
+                    _extract_special_url_result, url, format=format
+                )
             except _SpecialRouteBlocked as exc:
                 ordered_results[index] = {
                     "url": exc.url,
@@ -1544,12 +1537,11 @@ async def web_extract_tool(
 def check_web_api_key() -> bool:
     """Check whether the configured web backend is available.
 
-    Used as the ``check_fn`` gate for the ``web_search`` and ``web_extract``
-    tool registry entries — so a plugin-registered provider that reports
-    ``is_available()`` must light the tools up even when no built-in backend
-    has credentials (issues #28651, #31873). Resolution funnels through
-    :func:`_is_backend_available`, which delegates non-legacy names to the
-    registry.
+    Used as the ``check_fn`` gate for the ``web_search`` tool registry entry —
+    so a plugin-registered provider that reports ``is_available()`` must light
+    the search tool up even when no built-in backend has credentials (issues
+    #28651, #31873). Resolution funnels through :func:`_is_backend_available`,
+    which delegates non-legacy names to the registry.
     """
     # ``or ""``: a null ``web.backend`` value yields None from ``.get``, and
     # ``None.lower()`` would raise. Mirrors ``_get_backend``.
@@ -1577,6 +1569,17 @@ def check_web_api_key() -> bool:
     except Exception as exc:  # noqa: BLE001 — registry optional; never fatal
         logger.debug("web provider registry availability check failed: %s", exc)
         return False
+
+
+def check_web_extract_available() -> bool:
+    """Keep ``web_extract`` available even when no backend is configured.
+
+    The direct GitHub/raw and X-status routing paths can satisfy a subset of
+    extract requests without any configured provider, so the registry gate must
+    not hide the tool entirely just because generic crawling is unavailable.
+    Generic URLs still fail later with a clear backend-missing error.
+    """
+    return True
 
 
 if __name__ == "__main__":
@@ -1724,7 +1727,7 @@ registry.register(
         "markdown",
         char_limit=args.get("char_limit"),
     ),
-    check_fn=check_web_api_key,
+    check_fn=check_web_extract_available,
     requires_env=_web_requires_env(),
     is_async=True,
     emoji="📄",

@@ -15,6 +15,8 @@ def patch_web_extract_dependencies(monkeypatch, web_tools, provider=None):
     for name, value in ROUTING_PATCHES.items():
         monkeypatch.setattr(web_tools, name, value)
     monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: False)
+    monkeypatch.setattr(web_tools, "check_auxiliary_model", lambda: False)
+    monkeypatch.setattr(web_tools, "_get_default_summarizer_model", lambda: None)
     if provider is not None:
         monkeypatch.setattr("agent.web_search_registry.get_provider", lambda name: provider)
 
@@ -295,6 +297,74 @@ async def test_web_extract_preserves_input_order_with_routed_and_generic_urls(mo
 
 
 @pytest.mark.asyncio
+async def test_web_extract_preserves_input_order_when_provider_reorders_results(monkeypatch):
+    from tools import web_tools
+
+    provider = FakeExtractProvider([
+        {
+            "url": "https://second.example.com",
+            "title": "Second",
+            "content": "Second body",
+            "raw_content": "Second body",
+        },
+        {
+            "url": "https://first.example.com",
+            "title": "First",
+            "content": "First body",
+            "raw_content": "First body",
+        },
+    ])
+    patch_web_extract_dependencies(monkeypatch, web_tools, provider)
+
+    result = json.loads(
+        await web_tools.web_extract_tool(
+            ["https://first.example.com", "https://second.example.com"],
+            use_llm_processing=False,
+        )
+    )
+
+    assert [entry["url"] for entry in result["results"]] == [
+        "https://first.example.com",
+        "https://second.example.com",
+    ]
+    assert [entry["content"] for entry in result["results"]] == [
+        "First body",
+        "Second body",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_web_extract_marks_missing_provider_results_by_requested_url(monkeypatch):
+    from tools import web_tools
+
+    provider = FakeExtractProvider([
+        {
+            "url": "https://second.example.com",
+            "title": "Second",
+            "content": "Second body",
+            "raw_content": "Second body",
+        },
+    ])
+    patch_web_extract_dependencies(monkeypatch, web_tools, provider)
+
+    result = json.loads(
+        await web_tools.web_extract_tool(
+            ["https://first.example.com", "https://second.example.com"],
+            use_llm_processing=False,
+        )
+    )
+
+    assert result["results"][0] == {
+        "url": "https://first.example.com",
+        "title": "",
+        "content": "",
+        "error": "Extraction provider returned no result",
+    }
+    assert result["results"][1]["url"] == "https://second.example.com"
+    assert result["results"][1]["content"] == "Second body"
+
+
+@pytest.mark.asyncio
 async def test_web_extract_drops_extra_provider_results(monkeypatch):
     from tools import web_tools
 
@@ -371,10 +441,10 @@ async def test_provider_plugin_discovery_runs_once(monkeypatch):
         }
     ])
     patch_web_extract_dependencies(monkeypatch, web_tools, provider)
-    monkeypatch.setattr(web_tools, "_WEB_PROVIDER_PLUGINS_DISCOVERED", False)
     discover_calls = []
+    monkeypatch.setattr(web_tools, "_web_plugins_loaded", False)
     monkeypatch.setattr(
-        "hermes_cli.plugins.discover_plugins",
+        "hermes_cli.plugins._ensure_plugins_discovered",
         lambda: discover_calls.append("discover"),
     )
 
