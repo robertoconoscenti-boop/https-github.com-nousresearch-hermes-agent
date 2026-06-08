@@ -180,6 +180,7 @@ _USAGE_LIMIT_TRANSIENT_SIGNALS = [
     "try again",
     "retry",
     "resets at",
+    "reset at",
     "reset in",
     "wait",
     "requests remaining",
@@ -965,6 +966,26 @@ def _classify_by_status(
                 FailoverReason.overloaded,
                 retryable=True,
             )
+        # Most 429s are ordinary throttling (transient — resets on a timer), but
+        # some providers return a 429 for a HARD billing / account wall
+        # ("Insufficient balance … please recharge", "payment required",
+        # "credits exhausted") or a bare exhausted usage limit that will NOT
+        # clear without an account reset or operator action. Treating those as
+        # transient makes a kanban worker probe the wall every cooldown forever
+        # and burn paid requests (#41805, #31273). Disambiguate usage-limit
+        # wording the same way 402 and message-only errors already do: an
+        # explicit reset/retry/window signal stays transient; otherwise it is a
+        # hard billing/account wall. A plain 429 with no usage-limit or billing
+        # vocabulary remains rate_limit.
+        # Checked before the OpenRouter-upstream branch so a hard billing wall
+        # wrapped in an aggregator error isn't retried against a depleted balance.
+        if any(p in error_msg for p in _BILLING_PATTERNS):
+            return result_fn(
+                FailoverReason.billing,
+                retryable=False,
+                should_rotate_credential=True,
+                should_fallback=True,
+            )
         # Distinguish an OpenRouter-aggregator upstream 429 (an upstream model
         # like DeepSeek rate-limited OpenRouter's aggregate traffic) from an
         # account-level 429 (the user's key is actually throttled). OpenRouter
@@ -980,6 +1001,21 @@ def _classify_by_status(
                 should_rotate_credential=False,
                 should_fallback=True,
                 error_context=ctx,
+            )
+        # A bare usage/quota exhaustion with no reset evidence is also a hard
+        # wall. Keep explicit rate-limit vocabulary ("rate limit exceeded",
+        # "too many requests", RPM/TPM) on the normal transient path.
+        has_usage_limit = any(p in error_msg for p in _USAGE_LIMIT_PATTERNS)
+        has_rate_limit = any(p in error_msg for p in _RATE_LIMIT_PATTERNS)
+        has_transient_signal = any(
+            p in error_msg for p in _USAGE_LIMIT_TRANSIENT_SIGNALS
+        )
+        if has_usage_limit and not has_rate_limit and not has_transient_signal:
+            return result_fn(
+                FailoverReason.billing,
+                retryable=False,
+                should_rotate_credential=True,
+                should_fallback=True,
             )
         return result_fn(
             FailoverReason.rate_limit,
