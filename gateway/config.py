@@ -1252,6 +1252,20 @@ def load_gateway_config() -> GatewayConfig:
                             for cid, ov_data in raw_overrides.items()
                             if isinstance(ov_data, dict)
                         }
+                if plat == Platform.BLUEBUBBLES:
+                    for key in (
+                        "auto_react",
+                        "auto_react_type",
+                        "send_read_receipts",
+                        "split_paragraph_replies",
+                        "typing_indicators",
+                        "webhook_events",
+                        "webhook_host",
+                        "webhook_path",
+                        "webhook_port",
+                    ):
+                        if key in platform_cfg:
+                            bridged[key] = platform_cfg[key]
                 enabled_was_explicit = _cfg_toplevel and "enabled" in platform_cfg
                 if not bridged and not enabled_was_explicit and not has_channel_overrides:
                     continue
@@ -1984,14 +1998,22 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
         if Platform.BLUEBUBBLES not in config.platforms:
             config.platforms[Platform.BLUEBUBBLES] = PlatformConfig()
         config.platforms[Platform.BLUEBUBBLES].enabled = True
-        config.platforms[Platform.BLUEBUBBLES].extra.update({
+        extra = config.platforms[Platform.BLUEBUBBLES].extra
+        extra.update({
             "server_url": bluebubbles_server_url.rstrip("/"),
             "password": bluebubbles_password,
-            "webhook_host": getenv("BLUEBUBBLES_WEBHOOK_HOST", "127.0.0.1"),
-            "webhook_port": getenv_int("BLUEBUBBLES_WEBHOOK_PORT", 8645),
-            "webhook_path": getenv("BLUEBUBBLES_WEBHOOK_PATH", "/bluebubbles-webhook"),
-            "send_read_receipts": is_truthy_value(getenv("BLUEBUBBLES_SEND_READ_RECEIPTS", "true")),
         })
+        if "webhook_host" not in extra or os.getenv("BLUEBUBBLES_WEBHOOK_HOST"):
+            extra["webhook_host"] = getenv("BLUEBUBBLES_WEBHOOK_HOST", "127.0.0.1")
+        if "webhook_port" not in extra or os.getenv("BLUEBUBBLES_WEBHOOK_PORT"):
+            extra["webhook_port"] = getenv_int("BLUEBUBBLES_WEBHOOK_PORT", 8645)
+        if "webhook_path" not in extra or os.getenv("BLUEBUBBLES_WEBHOOK_PATH"):
+            extra["webhook_path"] = getenv("BLUEBUBBLES_WEBHOOK_PATH", "/bluebubbles-webhook")
+        bluebubbles_send_read_receipts = getenv("BLUEBUBBLES_SEND_READ_RECEIPTS")
+        if bluebubbles_send_read_receipts is not None or "send_read_receipts" not in extra:
+            extra["send_read_receipts"] = is_truthy_value(
+                bluebubbles_send_read_receipts or "true"
+            )
         bluebubbles_require_mention = getenv("BLUEBUBBLES_REQUIRE_MENTION")
         if bluebubbles_require_mention is not None:
             config.platforms[Platform.BLUEBUBBLES].extra["require_mention"] = (
