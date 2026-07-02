@@ -2009,7 +2009,9 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
             extra["webhook_port"] = getenv_int("BLUEBUBBLES_WEBHOOK_PORT", 8645)
         if "webhook_path" not in extra or os.getenv("BLUEBUBBLES_WEBHOOK_PATH"):
             extra["webhook_path"] = getenv("BLUEBUBBLES_WEBHOOK_PATH", "/bluebubbles-webhook")
-        bluebubbles_send_read_receipts = getenv("BLUEBUBBLES_SEND_READ_RECEIPTS")
+        # Use os.getenv here so an absent legacy env override remains None;
+        # the config helper normalizes missing values to an empty string.
+        bluebubbles_send_read_receipts = os.getenv("BLUEBUBBLES_SEND_READ_RECEIPTS")
         if bluebubbles_send_read_receipts is not None or "send_read_receipts" not in extra:
             extra["send_read_receipts"] = is_truthy_value(
                 bluebubbles_send_read_receipts or "true"
