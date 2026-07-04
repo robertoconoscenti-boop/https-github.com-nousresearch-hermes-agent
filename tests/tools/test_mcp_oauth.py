@@ -264,6 +264,7 @@ class TestBuildOAuthAuth:
         from urllib.parse import parse_qs
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        _set_interactive_stdin(monkeypatch)
         provider = build_oauth_auth("supabase", "https://mcp.supabase.com/mcp")
         provider.context.client_info = OAuthClientInformationFull.model_validate({
             "client_id": "client-id",
@@ -284,6 +285,7 @@ class TestBuildOAuthAuth:
         import httpx
 
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        _set_interactive_stdin(monkeypatch)
         provider = build_oauth_auth("supabase", "https://mcp.supabase.com/mcp")
         response = httpx.Response(201, json={
             "access_token": "access-token",
@@ -301,6 +303,7 @@ class TestBuildOAuthAuth:
     def test_cached_dcr_client_reuses_registered_redirect_port(self, tmp_path, monkeypatch):
         """Cached DCR clients must keep the registered redirect_uri port."""
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        _set_interactive_stdin(monkeypatch)
         token_dir = tmp_path / "mcp-tokens"
         token_dir.mkdir(parents=True)
         (token_dir / "supabase.client.json").write_text(json.dumps({

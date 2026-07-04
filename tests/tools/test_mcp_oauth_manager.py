@@ -470,6 +470,7 @@ async def test_manager_provider_token_exchange_includes_dcr_secret(tmp_path, mon
 
     reset_manager_for_tests()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _set_interactive_stdin(monkeypatch)
 
     mgr = MCPOAuthManager()
     provider = mgr.get_or_build_provider("supabase", "https://mcp.supabase.com/mcp", None)
@@ -493,6 +494,7 @@ def test_manager_reuses_cached_dcr_redirect_port(tmp_path, monkeypatch):
 
     reset_manager_for_tests()
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    _set_interactive_stdin(monkeypatch)
     token_dir = tmp_path / "mcp-tokens"
     token_dir.mkdir(parents=True)
     (token_dir / "supabase.client.json").write_text(json.dumps({
