@@ -8038,6 +8038,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
           /model <name> --global              — switch and persist (explicit)
           /model <name> --provider <provider> — switch provider + model
           /model --provider <provider>        — switch to provider, auto-detect model
+          /model <provider>:<name>            — colon form, only for a user-configured provider
 
         Persistence defaults to on (``model.persist_switch_by_default`` in
         config.yaml, default True). Use ``--session`` for a one-off switch.
