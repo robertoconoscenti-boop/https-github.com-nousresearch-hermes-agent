@@ -15,15 +15,18 @@ def _reset_registry():
 
 
 class _FakeCodexProvider(ImageGenProvider):
+    last_kwargs = None
+
     @property
     def name(self) -> str:
         return "codex"
 
     def generate(self, prompt, aspect_ratio="landscape", **kwargs):
+        type(self).last_kwargs = kwargs
         return {
             "success": True,
             "image": "/tmp/codex-test.png",
-            "model": "gpt-5.2-codex",
+            "model": kwargs.get("model") or "gpt-5.2-codex",
             "prompt": prompt,
             "aspect_ratio": aspect_ratio,
             "provider": "codex",
@@ -97,3 +100,51 @@ class TestPluginDispatch:
         assert payload["success"] is True
         assert payload["provider"] == "codex"
         assert payload["aspect_ratio"] == "portrait"
+
+    def test_dispatch_supports_one_call_provider_and_model_override(self, monkeypatch, tmp_path):
+        from tools import image_generation_tool
+        from hermes_cli import plugins as plugins_module
+        from agent import image_gen_registry as registry_module
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "config.yaml").write_text("image_gen:\n  provider: openai-codex\n  model: gpt-image-2-high\n")
+
+        monkeypatch.setattr(plugins_module, "_ensure_plugins_discovered", lambda force=False: None)
+        monkeypatch.setattr(registry_module, "get_provider", lambda name: _FakeCodexProvider() if name == "codex" else None)
+
+        dispatched = image_generation_tool._dispatch_to_plugin_provider(
+            "draw override cat",
+            "square",
+            provider_override="codex",
+            model_override="gpt-image-2-low",
+        )
+        assert dispatched is not None
+        payload = json.loads(dispatched)
+
+        assert payload["success"] is True
+        assert payload["provider"] == "codex"
+        assert payload["model"] == "gpt-image-2-low"
+        assert _FakeCodexProvider.last_kwargs is not None
+        assert _FakeCodexProvider.last_kwargs["model"] == "gpt-image-2-low"
+
+    def test_handler_forwards_provider_and_model_override(self, monkeypatch, tmp_path):
+        from tools import image_generation_tool
+        from hermes_cli import plugins as plugins_module
+        from agent import image_gen_registry as registry_module
+
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        (tmp_path / "config.yaml").write_text("image_gen:\n  provider: openai-codex\n  model: gpt-image-2-high\n")
+        monkeypatch.setattr(plugins_module, "_ensure_plugins_discovered", lambda force=False: None)
+        monkeypatch.setattr(registry_module, "get_provider", lambda name: _FakeCodexProvider() if name == "codex" else None)
+
+        result = json.loads(image_generation_tool._handle_image_generate({
+            "prompt": "draw handler cat",
+            "aspect_ratio": "portrait",
+            "provider": "codex",
+            "model": "gpt-image-2-medium",
+        }))
+
+        assert result["success"] is True
+        assert result["provider"] == "codex"
+        assert result["model"] == "gpt-image-2-medium"
+        assert result["aspect_ratio"] == "portrait"

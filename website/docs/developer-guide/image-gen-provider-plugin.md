@@ -273,6 +273,40 @@ Some backends return image URLs (fal, Replicate); others return base64 payloads 
 
 Drop a user plugin at `~/.hermes/plugins/image_gen/<name>/` with the same `name` property as a bundled one and enable it via `hermes plugins enable <name>` — the registry is last-writer-wins, so your version replaces the built-in. Useful for pointing an `openai` plugin at a private proxy, or swapping in a custom model catalog.
 
+## OpenAI-compatible endpoint aliases
+
+If your backend already implements the OpenAI Images API (`POST /v1/images/generations`), you do not need to write a Python plugin. Configure one or more aliases under `image_gen.openai_compatible.providers`; each alias is registered as a normal `image_generate` provider and can be selected globally or per call:
+
+```yaml
+image_gen:
+  provider: openai-codex
+  model: gpt-image-2-high
+  openai_compatible:
+    providers:
+      local-krea2:
+        display_name: Local Krea 2 Turbo
+        base_url: http://localhost:30122
+        api_key_env: KREA2_TOKEN     # or api_key_file / api_key
+        model: krea/Krea-2-Turbo
+        size_by_aspect:
+          square: 512x512
+          landscape: 1024x576
+          portrait: 576x1024
+        params:
+          response_format: b64_json
+          num_inference_steps: 8
+          guidance_scale: 1.0
+        timeout: 600
+```
+
+Then call:
+
+```json
+{"provider": "local-krea2", "model": "krea/Krea-2-Turbo", "prompt": "..."}
+```
+
+The alias provider accepts `b64_json` or URL outputs and caches the result under `$HERMES_HOME/cache/images/` before returning the image path.
+
 ## Testing
 
 ```bash

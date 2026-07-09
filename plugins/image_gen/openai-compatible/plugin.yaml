@@ -1,0 +1,5 @@
+name: openai-compatible
+version: 1.0.0
+description: "Generic OpenAI-compatible /v1/images/generations image provider aliases from image_gen.openai_compatible.providers."
+author: Hermes Agent
+kind: backend

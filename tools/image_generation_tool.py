@@ -527,26 +527,29 @@ def _submit_fal_request(model: str, arguments: Dict[str, Any]):
 # ---------------------------------------------------------------------------
 # Model resolution + payload construction
 # ---------------------------------------------------------------------------
-def _resolve_fal_model() -> tuple:
-    """Resolve the active FAL model from config.yaml (primary) or default.
+def _resolve_fal_model(model_override: Optional[str] = None) -> tuple:
+    """Resolve the FAL model from a call override, config.yaml, env, or default.
 
     Returns (model_id, metadata_dict). Falls back to DEFAULT_MODEL if the
-    configured model is unknown (logged as a warning).
+    selected model is unknown (logged as a warning).
     """
-    model_id = ""
-    try:
-        from hermes_cli.config import load_config
-        cfg = load_config()
-        img_cfg = cfg.get("image_gen") if isinstance(cfg, dict) else None
-        if isinstance(img_cfg, dict):
-            raw = img_cfg.get("model")
-            if isinstance(raw, str):
-                model_id = raw.strip()
-    except Exception as exc:
-        logger.debug("Could not load image_gen.model from config: %s", exc)
+    model_id = model_override.strip() if isinstance(model_override, str) else ""
+    source = "call override" if model_id else "config"
+    if not model_id:
+        try:
+            from hermes_cli.config import load_config
+            cfg = load_config()
+            img_cfg = cfg.get("image_gen") if isinstance(cfg, dict) else None
+            if isinstance(img_cfg, dict):
+                raw = img_cfg.get("model")
+                if isinstance(raw, str):
+                    model_id = raw.strip()
+        except Exception as exc:
+            logger.debug("Could not load image_gen.model from config: %s", exc)
 
     # Env var escape hatch (undocumented; backward-compat for tests/scripts).
     if not model_id:
+        source = "FAL_IMAGE_MODEL"
         model_id = os.getenv("FAL_IMAGE_MODEL", "").strip()
 
     if not model_id:
@@ -554,8 +557,8 @@ def _resolve_fal_model() -> tuple:
 
     if model_id not in FAL_MODELS:
         logger.warning(
-            "Unknown FAL model '%s' in config; falling back to %s",
-            model_id, DEFAULT_MODEL,
+            "Unknown FAL model '%s' in %s; falling back to %s",
+            model_id, source, DEFAULT_MODEL,
         )
         return DEFAULT_MODEL, FAL_MODELS[DEFAULT_MODEL]
 
@@ -838,6 +841,7 @@ def _postprocess_image_generate_result(raw: str, task_id: str | None = None) -> 
 def image_generate_tool(
     prompt: str,
     aspect_ratio: str = DEFAULT_ASPECT_RATIO,
+    model: Optional[str] = None,
     num_inference_steps: Optional[int] = None,
     guidance_scale: Optional[float] = None,
     num_images: Optional[int] = None,
@@ -861,7 +865,7 @@ def image_generate_tool(
     Returns a JSON string with ``{"success": bool, "image": url | None,
     "modality": "text" | "image", "error": str, "error_type": str}``.
     """
-    model_id, meta = _resolve_fal_model()
+    model_id, meta = _resolve_fal_model(model)
 
     # Collect any source images (primary + references) into one ordered list.
     source_images: list = []
@@ -1178,7 +1182,8 @@ IMAGE_GENERATE_SCHEMA = {
         "model supports it. Pass `image_url` to edit that image; add "
         "`reference_image_urls` for style/composition references; omit both "
         "for text-to-image. The underlying backend (FAL, OpenAI, xAI, etc.) "
-        "and model are user-configured and not selectable by the agent. "
+        "and model default to the user's configuration, but callers may pass "
+        "optional `provider` / `model` overrides for one-off switching. "
         "Returns the result in the `image` field — either a URL or an absolute "
         "file path. To show it to the user, reference that path/URL in your "
         "response using the file-delivery convention for the current platform "
@@ -1203,6 +1208,23 @@ IMAGE_GENERATE_SCHEMA = {
                 "enum": list(VALID_ASPECT_RATIOS),
                 "description": "The aspect ratio of the generated image. 'landscape' is 16:9 wide, 'portrait' is 16:9 tall, 'square' is 1:1.",
                 "default": DEFAULT_ASPECT_RATIO,
+            },
+            "provider": {
+                "type": "string",
+                "description": (
+                    "Optional one-call backend override. Examples: `openai-codex`, "
+                    "`xai`, `openai`, `fal`, `krea`. Omit to use the configured "
+                    "default image_gen.provider."
+                ),
+            },
+            "model": {
+                "type": "string",
+                "description": (
+                    "Optional one-call model override for the selected provider, "
+                    "for example `gpt-image-2-high`, `grok-imagine-image-quality`, "
+                    "or `fal-ai/flux-2/klein/9b`. Omit to use the provider's "
+                    "configured/default model."
+                ),
             },
             "image_url": {
                 "type": "string",
@@ -1276,6 +1298,8 @@ def _dispatch_to_plugin_provider(
     aspect_ratio: str,
     image_url: Optional[str] = None,
     reference_image_urls: Optional[list] = None,
+    provider_override: Optional[str] = None,
+    model_override: Optional[str] = None,
 ):
     """Route the call to a plugin-registered provider when one is selected.
 
@@ -1292,12 +1316,20 @@ def _dispatch_to_plugin_provider(
     they are forwarded to the provider's ``generate()`` so the backend can
     route to its edit endpoint.
     """
-    configured = _read_configured_image_provider()
+    configured = (
+        provider_override.strip()
+        if isinstance(provider_override, str) and provider_override.strip()
+        else _read_configured_image_provider()
+    )
     if not configured:
         return None
 
     # Also read configured model so we can pass it to the plugin
-    configured_model = _read_configured_image_model()
+    configured_model = (
+        model_override.strip()
+        if isinstance(model_override, str) and model_override.strip()
+        else _read_configured_image_model()
+    )
 
     try:
         # Import locally so plugin discovery isn't triggered just by
@@ -1515,6 +1547,8 @@ def _handle_image_generate(args, **kw):
     if not prompt:
         return tool_error("prompt is required for image generation")
     aspect_ratio = args.get("aspect_ratio", DEFAULT_ASPECT_RATIO)
+    provider = args.get("provider")
+    model = args.get("model")
     image_url = args.get("image_url")
     reference_image_urls = args.get("reference_image_urls")
     task_id = kw.get("task_id")
@@ -1526,6 +1560,8 @@ def _handle_image_generate(args, **kw):
         prompt, aspect_ratio,
         image_url=image_url,
         reference_image_urls=reference_image_urls,
+        provider_override=provider,
+        model_override=model,
     )
     if dispatched is not None:
         return _postprocess_image_generate_result(dispatched, task_id=task_id)
@@ -1546,6 +1582,7 @@ def _handle_image_generate(args, **kw):
     raw = image_generate_tool(
         prompt=prompt,
         aspect_ratio=aspect_ratio,
+        model=model,
         image_url=image_url,
         reference_image_urls=reference_image_urls,
     )
