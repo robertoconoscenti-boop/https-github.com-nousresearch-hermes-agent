@@ -1116,6 +1116,13 @@ class HonchoSessionManager:
         reasoning — cheaper and faster than dialectic_query. Good for
         factual lookups where the model will do its own synthesis.
 
+        Also queries the target peer's self-scope (target -> target) as a
+        fallback. Conclusions can be written from different observer
+        perspectives depending on configuration (e.g. the target peer
+        observing itself, or the assistant observing the target). Searching
+        only the assistant -> target scope can miss relevant facts, so we
+        merge both scopes for more complete recall.
+
         Args:
             session_key: Session to search against.
             query: Search query for semantic matching.
@@ -1131,7 +1138,9 @@ class HonchoSessionManager:
 
         try:
             observer_peer_id, target = self._resolve_observer_target(session, peer)
+            target_peer_id = self._resolve_peer_id(session, peer)
 
+            # Original scope (assistant perspective)
             ctx = self._fetch_peer_context(
                 observer_peer_id,
                 search_query=query,
@@ -1143,6 +1152,25 @@ class HonchoSessionManager:
             card = ctx["card"] or []
             if card:
                 parts.append("\n".join(f"- {f}" for f in card))
+
+            # Also query the target peer's self-scope directly. This covers
+            # conclusions written from the target peer's own perspective
+            # (target observing target) in addition to the default assistant
+            # perspective (assistant observing target).
+            try:
+                self_ctx = self._fetch_peer_context(
+                    target_peer_id,
+                    search_query=query,
+                    target=target_peer_id,
+                )
+                if self_ctx["representation"]:
+                    parts.append(self_ctx["representation"])
+                self_card = self_ctx["card"] or []
+                if self_card:
+                    parts.append("\n".join(f"- {f}" for f in self_card))
+            except Exception as e:
+                logger.debug("Honcho self-scope search failed: %s", e)
+
             return "\n\n".join(parts)
         except Exception as e:
             logger.debug("Honcho search_context failed: %s", e)
