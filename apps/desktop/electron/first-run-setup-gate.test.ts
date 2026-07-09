@@ -21,7 +21,7 @@ test('first-run setup gate skips non-bootstrap backends', async () => {
   const prompts = []
   const gate = createFirstRunSetupGate({ promptChoice: backend => prompts.push(backend), stuckAfterMs: 0 })
 
-  await gate.wait({ kind: 'remote', baseUrl: 'https://example.test' })
+  await gate.wait({ kind: 'remote' })
   await gate.wait(null)
 
   assert.deepEqual(prompts, [])
