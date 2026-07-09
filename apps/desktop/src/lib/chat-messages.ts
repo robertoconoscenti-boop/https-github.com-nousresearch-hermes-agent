@@ -48,6 +48,7 @@ export type GatewayEventPayload = {
   fast?: boolean
   yolo?: boolean
   running?: boolean
+  turn_started_at?: number | null
   cwd?: string
   branch?: string
   credential_warning?: string
