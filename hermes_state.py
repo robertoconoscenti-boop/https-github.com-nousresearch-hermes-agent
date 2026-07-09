@@ -4504,10 +4504,29 @@ class SessionDB:
                 return True
         return False
 
+    @staticmethod
+    def _is_cyrillic_codepoint(cp: int) -> bool:
+        return 0x0400 <= cp <= 0x04FF
+
+    @classmethod
+    def _contains_cyrillic(cls, text: str) -> bool:
+        """Check if text contains characters from the Cyrillic block."""
+        return any(cls._is_cyrillic_codepoint(ord(ch)) for ch in text)
+
     @classmethod
     def _count_cjk(cls, text: str) -> int:
         """Count CJK characters in text."""
         return sum(1 for ch in text if cls._is_cjk_codepoint(ord(ch)))
+
+    @classmethod
+    def _count_trigram_script_chars(cls, text: str) -> int:
+        """Count CJK and Cyrillic characters eligible for trigram search."""
+        return sum(
+            1
+            for ch in text
+            if cls._is_cjk_codepoint(ord(ch))
+            or cls._is_cyrillic_codepoint(ord(ch))
+        )
 
     def search_messages(
         self,
@@ -4537,9 +4556,9 @@ class SessionDB:
           - ``"newest"``: order by message timestamp DESC, then by rank.
           - ``"oldest"``: order by message timestamp ASC, then by rank.
 
-        The short-CJK LIKE fallback already orders by timestamp DESC and
-        ignores ``sort``. The trigram CJK path honours ``sort`` like the main
-        FTS5 path.
+        The short-script LIKE fallback already orders by timestamp DESC and
+        ignores ``sort``. The trigram path honours ``sort`` like the main FTS5
+        path.
 
         Rewound (``active=0``, ``compacted=0``) rows are excluded by default —
         the user took those back. Compaction-archived rows (``active=0``,
@@ -4568,7 +4587,7 @@ class SessionDB:
         else:
             sort_norm = None
 
-        # ORDER BY shared across the main FTS5 path and trigram CJK path.
+        # ORDER BY shared across the main FTS5 path and trigram path.
         # With sort set, timestamp is primary and rank is the tiebreaker.
         if sort_norm == "newest":
             order_by_sql = "ORDER BY m.timestamp DESC, rank"
@@ -4624,34 +4643,38 @@ class SessionDB:
             LIMIT ? OFFSET ?
         """
 
-        # CJK queries bypass the unicode61 FTS5 table.  The default tokenizer
-        # splits CJK characters into individual tokens, so "大别山项目" becomes
-        # "大 AND 别 AND 山 AND 项 AND 目" — producing false positives and
-        # missing exact phrase matches.
+        # CJK and Cyrillic queries bypass the unicode61 FTS5 table. The default
+        # tokenizer handles contiguous CJK runs poorly and does not stem
+        # inflected Cyrillic words, while the trigram table supports substring
+        # matching for both scripts.
         #
-        # For queries with 3+ CJK characters, we use the trigram FTS5 table
-        # (indexed substring matching with ranking and snippets).  For shorter
-        # CJK queries (1-2 chars), trigram can't match (it needs ≥9 UTF-8
-        # bytes = 3 CJK chars), so we fall back to LIKE.
+        # For queries with 3+ eligible characters per token, use the trigram
+        # FTS5 table (indexed substring matching with ranking and snippets).
+        # Trigram cannot match 1-2 character tokens, so those fall back to LIKE.
         is_cjk = self._contains_cjk(query)
-        if is_cjk:
+        is_cyrillic = self._contains_cyrillic(query)
+        if is_cjk or is_cyrillic:
             raw_query = query.strip('"').strip()
-            cjk_count = self._count_cjk(raw_query)
+            script_char_count = self._count_trigram_script_chars(raw_query)
 
-            # Per-token CJK length check (#20494): trigram needs >=3 CJK chars
-            # per token. A query like "广西 OR 桂林 OR 漓江" has cjk_count=6
-            # (>=3) but each individual token is only 2 chars — trigram returns 0.
-            # Route to LIKE when any non-operator CJK token is <3 CJK chars.
-            _tokens_for_check = [
+            # Per-token script length check (#20494): trigram needs >=3 indexed
+            # characters per token. Route to LIKE when any non-operator CJK or
+            # Cyrillic token is shorter.
+            script_tokens = [
                 t for t in raw_query.split()
-                if t.upper() not in {"AND", "OR", "NOT"} and self._contains_cjk(t)
+                if t.upper() not in {"AND", "OR", "NOT"}
+                and (self._contains_cjk(t) or self._contains_cyrillic(t))
             ]
-            _any_short_cjk = any(
-                self._count_cjk(t) < 3 for t in _tokens_for_check
+            any_short_script_token = any(
+                self._count_trigram_script_chars(t) < 3 for t in script_tokens
             )
 
             _trigram_succeeded = False
-            if cjk_count >= 3 and not _any_short_cjk and self._trigram_available:
+            if (
+                script_char_count >= 3
+                and not any_short_script_token
+                and self._trigram_available
+            ):
                 # Trigram FTS5 path — quote each non-operator token to handle
                 # FTS5 special chars (%, *, etc.) while preserving boolean
                 # operators (AND, OR, NOT) for multi-term queries.
@@ -4706,8 +4729,8 @@ class SessionDB:
                         matches = [dict(row) for row in tri_cursor.fetchall()]
                         _trigram_succeeded = True
             if not _trigram_succeeded:
-                # Short / mixed CJK query, trigram unavailable, or trigram
-                # <3 CJK chars. Fall back to LIKE substring search.
+                # Short / mixed script query, trigram unavailable, or a token
+                # under 3 eligible chars. Fall back to LIKE substring search.
                 # For multi-token OR queries (e.g. "广西 OR 桂林 OR 漓江"),
                 # build one LIKE condition per non-operator token so each term
                 # is matched independently (#20494).
