@@ -46,6 +46,10 @@ ACP_REGISTRY_MANIFEST = REPO_ROOT / "acp_registry" / "agent.json"
 # Auto-extracted from noreply emails + manual overrides
 AUTHOR_MAP = {
     "declanbatesmith@outlook.com": "cat-thats-fat",  # PR #60489 (desktop: first-run remote connection option)
+    "humphreysun98@gmail.com": "HumphreySun98",  # PR #60489 CI attribution after merging current main
+    "lemonwan@users.noreply.github.com": "lemonwan",  # PR #60489 CI attribution after merging current main
+    "luxuguangno1@163.com": "luxuguang-leo",  # PR #60489 CI attribution after merging current main
+    "sonxi@nous.local": "sonxi",  # PR #60489 CI attribution after merging current main
     "grace@weeb.onl": "evelynburger",  # PR #57544 salvage (gateway: webhook payload filters + route scripts; commit under unlinked identity)
     "contato@siteup.com.br": "SiteupAgencia",  # PR #57435 salvage (tui_gateway: back off notification poller when session is busy; #55578)
     "164521089+rainbowgits@users.noreply.github.com": "rainbowgore",  # PR #59405 salvage (mcp: bound stdio initialize handshake to stop subprocess/FD leak; #59349)
