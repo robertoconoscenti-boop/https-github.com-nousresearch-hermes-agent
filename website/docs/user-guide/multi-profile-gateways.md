@@ -189,6 +189,42 @@ Kanban workers only ever see their own profile's secrets). Kanban,
 profile-scoped skills/memory/SOUL, and model routing all behave per-profile
 exactly as they do with separate gateways.
 
+### Routing-only: one connection, many personas
+
+The rule in [#3](#3-per-credential-platforms-still-need-their-own-token-per-profile)
+assumes each profile brings its own credential. Some deployments want the
+opposite: **one** bot account whose personality depends on *where* it is
+talked to — e.g. a single Matrix account serving a different profile per
+room. For those, add `multiplex_routing_only` next to `multiplex_profiles`:
+
+```yaml
+gateway:
+  multiplex_profiles: true
+  multiplex_routing_only: true
+
+platforms:
+  matrix:
+    enabled: true
+    room_profile_map:
+      "!standup:example.org": coder
+      "!bookclub:example.org": writer
+```
+
+With routing-only on, the gateway starts **no** secondary-profile adapters —
+there is exactly one connection per platform, owned by the default profile,
+so nothing ever polls the same credential twice. Every served profile is
+still *registered*: it resolves to the shared adapters for authorization and
+replies, and it gets its **own pairing whitelist** (approving a user for
+`coder` does not approve them for `writer`). Inbound messages from a mapped
+room are stamped with that profile, so sessions, skills, memory, and model
+routing all resolve per-profile exactly as in full multiplexing; replies go
+out through the shared connection. Rooms not in the map (and rooms mapped to
+`default`) behave as the default profile.
+
+`room_profile_map` is currently implemented for Matrix. Other platforms
+ignore it; they simply serve the default profile unless you give them full
+per-profile adapters (flag off).
+
 ## Start, stop, or restart all gateways at once
 
 The CLI ships with single-profile lifecycle commands. To act across every

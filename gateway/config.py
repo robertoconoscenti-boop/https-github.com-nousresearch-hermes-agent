@@ -708,6 +708,19 @@ class GatewayConfig:
     # gateway behaves exactly as before — single HERMES_HOME, no profile stamping.
     multiplex_profiles: bool = False
 
+    # Routing-only multiplexing (opt-in refinement of multiplex_profiles; no
+    # effect unless multiplex_profiles is on). When True, the gateway does NOT
+    # start secondary-profile adapters — every profile shares the default
+    # profile's connections and credentials. Secondary profiles are still
+    # REGISTERED: ``_profile_adapters[profile]`` points at the shared adapter
+    # map and each profile gets its own PairingStore, so a stamped
+    # ``source.profile`` resolves to a live adapter for authorization and
+    # egress instead of failing closed. For deployments that route personas
+    # per-chat over one shared connection (e.g.
+    # ``platforms.matrix.room_profile_map``), where per-profile adapters would
+    # poll the same credential twice.
+    multiplex_routing_only: bool = False
+
     # Unauthorized DM policy
     unauthorized_dm_behavior: str = "pair"  # "pair" or "ignore"
 
@@ -824,6 +837,7 @@ class GatewayConfig:
             "thread_sessions_per_user": self.thread_sessions_per_user,
             "max_concurrent_sessions": self.max_concurrent_sessions,
             "multiplex_profiles": self.multiplex_profiles,
+            "multiplex_routing_only": self.multiplex_routing_only,
             "unauthorized_dm_behavior": self.unauthorized_dm_behavior,
             "streaming": self.streaming.to_dict(),
             "session_store_max_age_days": self.session_store_max_age_days,
@@ -898,6 +912,11 @@ class GatewayConfig:
         env_multiplex = _env_multiplex_profiles_override()
         if env_multiplex is not None:
             multiplex_profiles = env_multiplex
+        multiplex_routing_only = data.get("multiplex_routing_only")
+        if multiplex_routing_only is None and isinstance(nested_gateway, dict):
+            # Also honor gateway.multiplex_routing_only, mirroring
+            # gateway.multiplex_profiles above.
+            multiplex_routing_only = nested_gateway.get("multiplex_routing_only")
         if "max_concurrent_sessions" in data:
             max_concurrent_raw = data.get("max_concurrent_sessions")
             max_concurrent_key = "max_concurrent_sessions"
@@ -937,6 +956,7 @@ class GatewayConfig:
             group_sessions_per_user=_coerce_bool(group_sessions_per_user, True),
             thread_sessions_per_user=_coerce_bool(thread_sessions_per_user, False),
             multiplex_profiles=_coerce_bool(multiplex_profiles, False),
+            multiplex_routing_only=_coerce_bool(multiplex_routing_only, False),
             max_concurrent_sessions=max_concurrent_sessions,
             unauthorized_dm_behavior=unauthorized_dm_behavior,
             streaming=StreamingConfig.from_dict(data.get("streaming", {})),
@@ -1053,11 +1073,18 @@ def load_gateway_config() -> GatewayConfig:
             if "multiplex_profiles" in yaml_cfg:
                 gw_data["multiplex_profiles"] = yaml_cfg["multiplex_profiles"]
 
+            # Routing-only refinement: same top-level + nested acceptance as
+            # multiplex_profiles.
+            if "multiplex_routing_only" in yaml_cfg:
+                gw_data["multiplex_routing_only"] = yaml_cfg["multiplex_routing_only"]
+
             gateway_section = yaml_cfg.get("gateway")
             if isinstance(gateway_section, dict):
                 if "multiplex_profiles" in gateway_section and "multiplex_profiles" not in gw_data:
                     # gateway.multiplex_profiles written by `hermes config set gateway.multiplex_profiles true`
                     gw_data["multiplex_profiles"] = gateway_section["multiplex_profiles"]
+                if "multiplex_routing_only" in gateway_section and "multiplex_routing_only" not in gw_data:
+                    gw_data["multiplex_routing_only"] = gateway_section["multiplex_routing_only"]
                 if "max_concurrent_sessions" in gateway_section:
                     gw_data["max_concurrent_sessions"] = gateway_section["max_concurrent_sessions"]
 
@@ -1230,6 +1257,12 @@ def load_gateway_config() -> GatewayConfig:
                     bridged["group_user_allowed_commands"] = platform_cfg["group_user_allowed_commands"]
                 if plat in {Platform.DISCORD, Platform.SLACK} and "channel_skill_bindings" in platform_cfg:
                     bridged["channel_skill_bindings"] = platform_cfg["channel_skill_bindings"]
+                if plat == Platform.MATRIX and "room_profile_map" in platform_cfg:
+                    room_profile_map = platform_cfg["room_profile_map"]
+                    if isinstance(room_profile_map, dict):
+                        bridged["room_profile_map"] = {
+                            str(k): str(v) for k, v in room_profile_map.items()
+                        }
                 if "channel_prompts" in platform_cfg:
                     channel_prompts = platform_cfg["channel_prompts"]
                     if isinstance(channel_prompts, dict):

@@ -878,6 +878,18 @@ class MatrixAdapter(BasePlatformAdapter):
             self._allowed_rooms: Set[str] = {
                 r.strip() for r in str(allowed_rooms_raw).split(",") if r.strip()
             }
+        # Per-room persona routing: room_id -> profile name. Inbound sources
+        # from a mapped room get source.profile stamped in
+        # _resolve_message_context, so the agent turn resolves that profile's
+        # config/skills/sessions. The gateway registers these profiles'
+        # shared-adapter + pairing state when gateway.multiplex_routing_only
+        # is on (see GatewayRunner._start_secondary_profile_adapters).
+        room_profile_raw = config.extra.get("room_profile_map")
+        self._room_profile_map: Dict[str, str] = (
+            {str(k).strip(): str(v).strip() for k, v in room_profile_raw.items()}
+            if isinstance(room_profile_raw, dict)
+            else {}
+        )
         self._allow_room_mentions: bool = os.getenv(
             "MATRIX_ALLOW_ROOM_MENTIONS", "false"
         ).lower() in ("true", "1", "yes")
@@ -2701,6 +2713,20 @@ class MatrixAdapter(BasePlatformAdapter):
 
         if thread_id:
             self._threads.mark(thread_id)
+
+        # Per-room persona routing: stamp the mapped profile so session
+        # keying, authorization, and the agent turn resolve to that profile.
+        # "default" (and unmapped rooms) stay unstamped — an unstamped source
+        # is the active profile, and stamping "default" explicitly would make
+        # _authorization_adapter treat it as a secondary profile.
+        mapped_profile = self._room_profile_map.get(room_id, "")
+        if mapped_profile and mapped_profile != "default" and not source.profile:
+            source.profile = mapped_profile
+            logger.info(
+                "Matrix: routing message from room %s to profile %s",
+                room_id,
+                mapped_profile,
+            )
 
         self._background_read_receipt(room_id, event_id)
 
