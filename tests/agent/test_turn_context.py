@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from agent.context_compressor import ContextCompressor
+from agent.pattern_detector import ToolPatternDetector
 from agent.turn_context import TurnContext, build_turn_context
 from hermes_state import SessionDB
 
@@ -64,6 +65,7 @@ class _FakeAgent:
         self._user_turn_count = 0
         self._todo_store = _FakeTodoStore()
         self._tool_guardrails = _FakeGuardrails()
+        self._pattern_detector = ToolPatternDetector()
         self._compression_warning = None
         self._interrupt_requested = False
         self._memory_write_origin = "assistant_tool"
