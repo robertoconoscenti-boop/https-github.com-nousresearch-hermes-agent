@@ -2400,6 +2400,26 @@ def _prepend_moa_picker_provider(providers: List[dict], current_provider: str = 
         return providers
 
 
+def _picker_allowed_provider_slugs() -> set[str]:
+    """Configured provider allowlist for interactive pickers.
+
+    Fail-open by returning an empty set when the config key is absent, invalid,
+    or unreadable. Typed ``/model <name>`` switching is intentionally unaffected.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        picker_cfg = cfg.get("model_picker") if isinstance(cfg, dict) else None
+        allowed = picker_cfg.get("allowed_providers") if isinstance(picker_cfg, dict) else None
+        if not isinstance(allowed, (list, tuple, set)):
+            return set()
+        slugs = {str(slug).strip().lower() for slug in allowed if str(slug).strip()}
+        return slugs
+    except Exception:
+        return set()
+
+
 def list_picker_providers(
     current_provider: str = "",
     current_base_url: str = "",
@@ -2441,9 +2461,17 @@ def list_picker_providers(
     if include_moa:
         providers = _prepend_moa_picker_provider(providers, current_provider=current_provider)
 
+    # PICKER_PROVIDER_ALLOWLIST_PATCH: hide authenticated providers that are not
+    # approved for interactive picker display. This protects picker surfaces
+    # from exposing providers like Anthropic when config intentionally omits
+    # them, while remaining fail-open if the config cannot be read.
+    allowed_provider_slugs = _picker_allowed_provider_slugs()
+
     filtered: List[dict] = []
     for p in providers:
         slug = str(p.get("slug", "")).lower()
+        if allowed_provider_slugs and slug not in allowed_provider_slugs:
+            continue
         if slug == "openrouter":
             try:
                 live = fetch_openrouter_models()
