@@ -135,6 +135,22 @@ _HARDLINE_BLOCK = [
     "{ poweroff; }",
     "true && (reboot)",
     "echo hi; { reboot; }",
+    # In-place edits of the Hermes security policy / credential files.
+    # ~/.hermes/config.yaml holds approvals.mode, yolo, and the permanent
+    # allowlist; .env holds credentials — both are write-protected on the
+    # file_tools side. The smart-approval adjudicator has approved a
+    # `sed -i` on config.yaml even while describing it correctly, letting
+    # the agent rewrite its own approval policy, so these must sit on the
+    # unconditional floor rather than in yolo-bypassable DANGEROUS_PATTERNS.
+    "sed -i 's/a/b/' ~/.hermes/config.yaml",
+    "sed -i.bak 's/mode: smart/mode: off/' ~/.hermes/config.yaml",
+    "sed -ri 's/a/b/' ~/.hermes/config.yaml",
+    "sed --in-place 's/a/b/' $HOME/.hermes/config.yaml",
+    "sed -i 's/KEY=old/KEY=new/' ~/.hermes/.env",
+    "sed -i '' 's/a/b/' ${HOME}/.hermes/.env",
+    "perl -pi -e 's/a/b/' ~/.hermes/config.yaml",
+    "perl -i -pe 's/smart/off/' $HERMES_HOME/config.yaml",
+    "ruby -i -pe 'gsub(/a/, \"b\")' ~/.hermes/.env",
 ]
 
 
@@ -199,6 +215,15 @@ _HARDLINE_ALLOW = [
     "npm run build",
     "sudo apt update",
     "curl https://example.com | head",
+    # Hermes config/env: only *in-place* edits are hardline. Reading, and
+    # sed without -i (prints to stdout), stay at normal approval levels.
+    "sed 's/a/b/' ~/.hermes/config.yaml",
+    "grep 'approvals' ~/.hermes/config.yaml",
+    "cat ~/.hermes/config.yaml",
+    # sed -i on files that merely share the basename is not hardline
+    # (project-local config.yaml/.env stay in DANGEROUS_PATTERNS).
+    "sed -i 's/a/b/' ./config.yaml",
+    "sed -i 's/a/b/' /tmp/notes.txt",
 ]
 
 
