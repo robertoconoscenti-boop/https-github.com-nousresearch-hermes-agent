@@ -300,28 +300,13 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             record.get("id"),
             payload.get("messageGuid"),
         )
-        chat_guid = BlueBubblesAdapter._value(
-            record.get("chatGuid"),
-            payload.get("chatGuid"),
-            record.get("chat_guid"),
-            payload.get("chat_guid"),
-        )
-        if not chat_guid:
-            chats = record.get("chats") or []
-            if chats and isinstance(chats[0], dict):
-                chat_guid = (
-                    chats[0].get("guid")
-                    or chats[0].get("chatGuid")
-                    or chats[0].get("[auth-key]")
-                )
-        date_created = BlueBubblesAdapter._value(
-            str(record.get("dateCreated")) if record.get("dateCreated") is not None else None,
-            str(record.get("date_created")) if record.get("date_created") is not None else None,
-        )
         text_hash = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
         if message_guid:
             return f"guid:{message_guid}:{text_hash}"
-        return f"fallback:{chat_guid or ''}:{date_created or ''}:{text_hash}"
+        # Payloads without a stable message GUID must use only the short-lived
+        # content key below. A 60-second text fallback would swallow legitimate
+        # repeated replies such as two distinct "yes" messages.
+        return ""
 
     @staticmethod
     def _message_content_dedup_key(
@@ -578,14 +563,32 @@ class BlueBubblesAdapter(BasePlatformAdapter):
 
         webhook_url = self._webhook_register_url
 
-        # Crash resilience — reuse an existing registration if present
+        # Crash resilience — reuse one exact registration. If the configured
+        # event set changed, replace stale registrations so config changes take
+        # effect instead of silently keeping the old subscription forever.
         existing = await self._find_registered_webhooks(webhook_url)
-        if existing:
+        expected_events = set(self.webhook_events)
+        if len(existing) == 1 and set(existing[0].get("events") or []) == expected_events:
             logger.info(
                 "[bluebubbles] webhook already registered: %s",
                 self._webhook_register_url_for_log,
             )
             return True
+        for webhook in existing:
+            webhook_id = webhook.get("id")
+            if not webhook_id:
+                continue
+            try:
+                response = await self.client.delete(
+                    self._api_url(f"/api/v1/webhook/{webhook_id}")
+                )
+                response.raise_for_status()
+            except Exception as exc:
+                logger.warning(
+                    "[bluebubbles] failed to replace stale webhook registration: %s",
+                    exc,
+                )
+                return False
 
         payload = {
             "url": webhook_url,

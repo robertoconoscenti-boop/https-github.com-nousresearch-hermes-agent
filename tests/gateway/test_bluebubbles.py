@@ -851,7 +851,6 @@ class TestBlueBubblesWebhookHandling:
         first_payload = {
             "type": "new-message",
             "data": {
-                "guid": "msg-guid-a",
                 "text": "yes",
                 "handle": {"address": "+155****4567"},
                 "isFromMe": False,
@@ -861,7 +860,6 @@ class TestBlueBubblesWebhookHandling:
         second_payload = {
             "type": "new-message",
             "data": {
-                "guid": "msg-guid-b",
                 "text": "yes",
                 "handle": {"address": "+155****4567"},
                 "isFromMe": False,
@@ -874,7 +872,7 @@ class TestBlueBubblesWebhookHandling:
         await adapter._handle_webhook(_FakeBlueBubblesRequest(second_payload))
         await asyncio.sleep(0)
 
-        assert handled == [("yes", "msg-guid-a"), ("yes", "msg-guid-b")]
+        assert handled == [("yes", None), ("yes", None)]
 
 
 class TestBlueBubblesWebhookParsing:
@@ -1438,7 +1436,7 @@ class TestBlueBubblesWebhookRegistration:
         url = adapter._webhook_register_url
         adapter.client = self._mock_client(
             get_response={"status": 200, "data": [
-                {"id": 7, "url": url, "events": ["new-message"]},
+                {"id": 7, "url": url, "events": ["new-message", "updated-message"]},
             ]},
         )
 
@@ -1456,6 +1454,48 @@ class TestBlueBubblesWebhookRegistration:
         )
         assert ok is True
         assert not post_called, "Should reuse existing, not POST again"
+
+    def test_register_replaces_existing_when_event_set_changes(self, monkeypatch):
+        """Config changes must replace a stale registration instead of reusing it."""
+        import asyncio
+
+        adapter = _make_adapter(monkeypatch)
+        url = adapter._webhook_register_url
+        deleted = []
+        posted = []
+        adapter.client = self._mock_client(
+            get_response={
+                "status": 200,
+                "data": [{"id": 7, "url": url, "events": ["new-message"]}],
+            },
+            post_response={"status": 200, "data": {"id": 8}},
+        )
+
+        original_delete = adapter.client.delete
+
+        async def tracking_delete(*args, **kwargs):
+            deleted.append(args[0])
+            return await original_delete(*args, **kwargs)
+
+        original_post = adapter._api_post
+
+        async def tracking_post(path, payload):
+            posted.append((path, payload))
+            return await original_post(path, payload)
+
+        adapter.client.delete = tracking_delete
+        adapter._api_post = tracking_post
+
+        ok = asyncio.get_event_loop().run_until_complete(adapter._register_webhook())
+
+        assert ok is True
+        assert len(deleted) == 1
+        assert posted == [
+            (
+                "/api/v1/webhook",
+                {"url": url, "events": ["new-message", "updated-message"]},
+            )
+        ]
 
     def test_register_returns_false_without_client(self, monkeypatch):
         import asyncio

@@ -77,8 +77,9 @@ platforms:
     # the platform length limit. Set true to split paragraphs into bubbles.
     split_paragraph_replies: false
 
-    # BlueBubbles typing indicators can get stuck, so they default off.
-    typing_indicators: false
+    # Typing indicators default on. Set false to opt out if BlueBubbles/iMessage
+    # leaves a stale typing bubble in your environment.
+    typing_indicators: true
 
     # Mark inbound iMessages read after processing.
     send_read_receipts: true
