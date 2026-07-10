@@ -1315,7 +1315,9 @@ def restore_primary_runtime(agent) -> bool:
         agent._fallback_index = 0
         # Clear unavailable-fallback-key poison so previous transient
         # errors do not permanently skip now-healthy chain entries.
-        agent._unavailable_fallback_keys.clear()
+        _unavailable = getattr(agent, "_unavailable_fallback_keys", None)
+        if _unavailable is not None:
+            _unavailable.clear()
 
         # Re-enable streaming (may have been disabled by a provider
         # that rejected it while on fallback — primary supports it).
