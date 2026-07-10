@@ -1404,6 +1404,13 @@ class TestPgrepKillExpansion:
         dangerous, _, _ = detect_dangerous_command(cmd)
         assert dangerous is True
 
+    def test_pkill_openclaw_detected(self):
+        """Legacy OpenClaw gateway self-termination must require approval."""
+        cmd = "pkill openclaw"
+        dangerous, _, desc = detect_dangerous_command(cmd)
+        assert dangerous is True
+        assert "openclaw" in desc.lower()
+
     def test_safe_kill_pid_not_flagged(self):
         """A plain 'kill 12345' (literal PID, no expansion) must stay safe."""
         cmd = "kill 12345"
