@@ -544,6 +544,16 @@ _PROVIDER_MODELS: dict[str, list[str]] = {
     # Azure Foundry: user-provided endpoint and model.
     # Empty list because models depend on the endpoint configuration.
     "azure-foundry": [],
+    "cloudflare": [
+        "@cf/moonshotai/kimi-k2.6",
+        "@cf/google/gemma-4-26b-a4b-it",
+        "@cf/meta/llama-4-scout-17b-16e-instruct",
+        "@cf/moonshotai/kimi-k2.5",
+        "@cf/nvidia/nemotron-3-120b-a12b",
+        "@cf/openai/gpt-oss-120b",
+        "@cf/openai/gpt-oss-20b",
+        "@cf/zai-org/glm-4.7-flash",
+    ],
     "novita": [
         "moonshotai/kimi-k2.5",
         "minimax/minimax-m2.7",
@@ -1082,6 +1092,7 @@ CANONICAL_PROVIDERS: list[ProviderEntry] = [
     ProviderEntry("opencode-go",    "OpenCode Go",              "OpenCode Go (Open models subscription)"),
     ProviderEntry("bedrock",        "AWS Bedrock",              "AWS Bedrock (Claude, Nova, Llama, DeepSeek; IAM or API key)"),
     ProviderEntry("azure-foundry",  "Azure Foundry",            "Azure Foundry (OpenAI-style or Anthropic-style endpoint, your Azure AI deployment)"),
+    ProviderEntry("cloudflare",     "Cloudflare Workers AI",    "Cloudflare Workers AI (OSS models on serverless GPU, pay-per-token)"),
     ProviderEntry("qwen-oauth",     "Qwen OAuth (Portal)",      "Qwen OAuth (Reuses local Qwen CLI login)"),
 ]
 
@@ -1240,6 +1251,11 @@ _PROVIDER_ALIASES = {
     "arceeai": "arcee",
     "gmi-cloud": "gmi",
     "gmicloud": "gmi",
+    "cloudflare-workers-ai": "cloudflare",
+    "workers-ai": "cloudflare",
+    "workersai": "cloudflare",
+    "cf": "cloudflare",
+    "cf-ai": "cloudflare",
     "minimax-china": "minimax-cn",
     "minimax_cn": "minimax-cn",
     "minimax-portal": "minimax-oauth",
@@ -3626,6 +3642,24 @@ def fetch_api_models(
     Returns a list of model ID strings, or ``None`` if the endpoint could not
     be reached (network error, timeout, auth failure, etc.).
     """
+    # Cloudflare Workers AI uses a native catalog endpoint (/ai/models/search)
+    # instead of the OpenAI-compatible /models endpoint. Detect and route.
+    if base_url and api_key:
+        try:
+            from agent.cloudflare_workers_ai import (
+                is_cloudflare_workers_ai_base_url,
+                fetch_cloudflare_model_catalog,
+                cloudflare_model_names,
+            )
+        except ImportError:
+            pass
+        else:
+            if is_cloudflare_workers_ai_base_url(base_url):
+                entries = fetch_cloudflare_model_catalog(api_key, base_url, timeout=timeout)
+                if entries is not None:
+                    return cloudflare_model_names({"result": entries})
+                return None
+
     return probe_api_models(
         api_key,
         base_url,
