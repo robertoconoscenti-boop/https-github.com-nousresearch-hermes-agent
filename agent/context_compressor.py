@@ -224,10 +224,12 @@ _AUTO_FOCUS_MAX_TURNS = 3
 _AUTO_FOCUS_TURN_MAX_CHARS = 260
 _AUTO_FOCUS_MAX_CHARS = 700
 # Keep a short run of recent messages verbatim even when the token budget is
-# already exhausted.  The public ``protect_last_n`` default is intentionally
-# high for small/light tails, but using all 20 as a hard floor here would bring
-# back the old large-tool-output case where nothing can be compacted.
-_MAX_TAIL_MESSAGE_FLOOR = 8
+# Default cap for the compaction tail message floor.  ``protect_last_n`` is
+# honored up to this cap; the cap avoids preserving a whole run of bulky
+# tool outputs on every compaction.  Overridable via
+# ``compression.max_tail_message_floor`` in config.yaml (#45259 hardened the
+# floor from 3 to ``min(protect_last_n, 8)``; this makes the 8 configurable).
+_DEFAULT_MAX_TAIL_MESSAGE_FLOOR = 8
 
 # Models with context windows below this get their compression threshold
 # floored at ``_SMALL_CTX_THRESHOLD_PERCENT`` (raise-only — an explicitly
@@ -1044,7 +1046,8 @@ class ContextCompressor(ContextEngine):
         api_mode: str = "",
         abort_on_summary_failure: bool = False,
         max_tokens: int | None = None,
-    ):
+        max_tail_message_floor: int = 0,
+    ) -> None:
         self.model = model
         self.base_url = base_url
         self.api_key = api_key
@@ -1067,6 +1070,13 @@ class ContextCompressor(ContextEngine):
         # When False (default = historical behavior), insert a
         # deterministic "summary unavailable" handoff and drop the middle window.
         self.abort_on_summary_failure = abort_on_summary_failure
+        # Configurable cap for the tail message floor (see
+        # _find_tail_cut_by_tokens).  0 = use the module-level default
+        # (_DEFAULT_MAX_TAIL_MESSAGE_FLOOR = 8), preserving backward
+        # compatibility.  Set higher (e.g. 20) to keep more recent
+        # messages verbatim during compaction at the cost of a smaller
+        # summarization window when tool outputs are bulky.
+        self.max_tail_message_floor = max(0, int(max_tail_message_floor or 0))
 
         self.context_length = get_model_context_length(
             model, base_url=base_url, api_key=api_key,
@@ -2393,6 +2403,13 @@ This compaction should PRIORITISE preserving all information related to the focu
             return 0
         return self.protect_first_n
 
+    @property
+    def _effective_max_tail_message_floor(self) -> int:
+        """Resolved tail-floor cap: config override or module default."""
+        if self.max_tail_message_floor > 0:
+            return self.max_tail_message_floor
+        return _DEFAULT_MAX_TAIL_MESSAGE_FLOOR
+
     def _protect_head_size(self, messages: List[Dict[str, Any]]) -> int:
         """Total count of head messages to protect.
 
@@ -2695,7 +2712,7 @@ This compaction should PRIORITISE preserving all information related to the focu
         # ``protect_last_n`` remains a minimum up to the cap; the cap avoids
         # preserving a whole run of bulky tool outputs on every compaction.
         available_tail = max(0, n - head_end - 1)
-        min_tail_floor = max(3, min(self.protect_last_n, _MAX_TAIL_MESSAGE_FLOOR))
+        min_tail_floor = max(3, min(self.protect_last_n, self._effective_max_tail_message_floor))
         # Leave at least two non-head messages available to summarize on short
         # transcripts; otherwise compression can replace a tiny middle with a
         # summary and save no messages at all.
