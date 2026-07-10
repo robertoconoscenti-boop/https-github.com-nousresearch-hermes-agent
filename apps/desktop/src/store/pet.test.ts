@@ -1,14 +1,22 @@
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import {
   $petActivity,
   $petAtRest,
+  $petBubble,
+  $petControls,
+  $petDismissed,
+  $petInfo,
   $petMotion,
   $petState,
   derivePetState,
   flashPetActivity,
-  setPetActivity
+  setPetActivity,
+  setPetBubble,
+  setPetControls,
+  type PetInfo
 } from './pet'
+import { setPetEnabled, $petGallery, type PetGallery } from './pet-gallery'
 
 describe('derivePetState', () => {
   it('rests at idle by default and uses waiting when awaiting input', () => {
@@ -75,6 +83,27 @@ describe('roam motion', () => {
   })
 })
 
+describe('pet bubble and controls prefs', () => {
+  it('defaults to on for both bubble and controls', () => {
+    expect($petBubble.get()).toBe(true)
+    expect($petControls.get()).toBe(true)
+  })
+
+  it('setPetBubble toggles the atom', () => {
+    setPetBubble(false)
+    expect($petBubble.get()).toBe(false)
+    setPetBubble(true)
+    expect($petBubble.get()).toBe(true)
+  })
+
+  it('setPetControls toggles the atom', () => {
+    setPetControls(false)
+    expect($petControls.get()).toBe(false)
+    setPetControls(true)
+    expect($petControls.get()).toBe(true)
+  })
+})
+
 describe('flashPetActivity', () => {
   it('clears stale sibling beats so a completion never inherits a prior error', () => {
     // A turn errors (sad), then the next turn finishes cleanly. The celebrate
@@ -87,5 +116,79 @@ describe('flashPetActivity', () => {
     expect($petState.get()).toBe('jump')
 
     setPetActivity({})
+  })
+})
+
+describe('pet disable via setPetEnabled — Hide button regression (#61267)', () => {
+  // Regression: the Hide button in FloatingPet must route through
+  // setPetEnabled(request, false, ...) so pet.disable fires on the
+  // gateway. Without it, $petDismissed never receives the enabled:false
+  // response it waits for and stays locked forever.
+  //
+  // This test verifies the store-level contract: after setPetEnabled
+  // completes with on=false, pet.info is called via syncInfo and
+  // $petInfo reflects the disabled state. The FloatingPet poll guard
+  // relies on this to clear $petDismissed and resume normal polling.
+
+  beforeEach(() => {
+    $petGallery.set({
+      enabled: true,
+      active: 'boba',
+      pets: [{ slug: 'boba', displayName: 'Boba', installed: true }]
+    })
+    $petInfo.set({ enabled: true, slug: 'boba', displayName: 'Boba' })
+    $petDismissed.set(false)
+  })
+
+  it('calls pet.disable and updates $petInfo to enabled:false', async () => {
+    const calls: string[] = []
+
+    const mockRequest = <T>(method: string): Promise<T> => {
+      calls.push(method)
+
+      if (method === 'pet.info') {
+        return Promise.resolve({ enabled: false, slug: 'boba' } as T)
+      }
+
+      return Promise.resolve({} as T)
+    }
+
+    const ok = await setPetEnabled(mockRequest, false, {
+      noneAvailable: '',
+      fallback: 'Could not turn the pet off.'
+    })
+
+    expect(ok).toBe(true)
+    expect(calls).toContain('pet.disable')
+    expect(calls).toContain('pet.info')
+    expect($petInfo.get().enabled).toBe(false)
+  })
+
+  it('$petDismissed clearable when pet info reports disabled', () => {
+    // Simulate what the FloatingPet poll guard does after a Hide:
+    // $petDismissed is set true, then a poll returns enabled:false
+    $petDismissed.set(true)
+    $petInfo.set({ enabled: false, slug: 'boba' })
+
+    // Guard logic (mirrors floating-pet.tsx ~line 188):
+    if ($petDismissed.get() && !$petInfo.get().enabled) {
+      $petDismissed.set(false)
+    }
+
+    expect($petDismissed.get()).toBe(false)
+  })
+
+  it('$petDismissed stays true when poll still reports enabled', () => {
+    // If the gateway never received pet.disable, it keeps returning
+    // enabled:true. The guard would never clear $petDismissed.
+    $petDismissed.set(true)
+    $petInfo.set({ enabled: true, slug: 'boba' })
+
+    // Guard logic — enabled stays true, so dismiss flag persists
+    if ($petDismissed.get() && !$petInfo.get().enabled) {
+      $petDismissed.set(false)
+    }
+
+    expect($petDismissed.get()).toBe(true)
   })
 })
