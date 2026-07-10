@@ -1,0 +1,60 @@
+# Nous-approved MCP catalog entry.
+# Presence in this directory = approval. Merged via PR review.
+manifest_version: 1
+
+name: memkeeper
+description: Keep durable agent memory locally in a portable SQLite store.
+source: https://github.com/teflon07/memkeeper
+
+# memkeeper is a local stdio server. The `env` launcher makes semantic
+# retrieval fail closed if the local models have not been installed.
+transport:
+  type: stdio
+  command: env
+  args:
+    - MEMKEEPER_REQUIRE_SEMANTIC=1
+    - "${INSTALL_DIR}/bin/memkeeper"
+    - mcp
+
+# Clone an immutable source revision, then use the project's release installer.
+# The installer pins the matching release archive and verifies its SHA-256
+# before placing the binary inside Hermes's managed MCP install directory.
+install:
+  type: git
+  url: https://github.com/teflon07/memkeeper.git
+  ref: 8f8b775431d1aa8e69b542973a88feb360998918
+  bootstrap:
+    - "MEMKEEPER_VERSION=v0.2.13 MEMKEEPER_INSTALL_DIR=$PWD/bin ./install.sh"
+
+auth:
+  type: none
+
+# Default to recall, context assembly, and intentional durable writes. Keep
+# destructive and graph-mutating actions opt-in through `hermes mcp configure`.
+tools:
+  default_enabled:
+    - stats
+    - search
+    - get
+    - memory_list
+    - entity_search
+    - graph_neighbors
+    - graph_context
+    - dream_graph
+    - remember
+    - pack
+    - candidate_submit
+    - candidate_list
+
+post_install: |
+  memkeeper stores data locally in ~/.memkeeper/store.sqlite by default.
+  Before use, run this from the MCP install directory shown above:
+
+    bin/memkeeper pull-models
+
+  This entry requires semantic retrieval. Until the on-device models are
+  installed, requests fail rather than silently serving lexical-only search.
+
+  An OpenAI-compatible embeddings API is also supported. To use it instead of
+  local models, add the documented MEMKEEPER_EMBED_* settings to this server's
+  config env block, then re-embed the store before use.
