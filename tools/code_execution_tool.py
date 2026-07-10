@@ -1756,9 +1756,10 @@ def _resolve_child_cwd(mode: str, staging_dir: str) -> str:
     """
     if mode != "project":
         return staging_dir
-    raw = os.environ.get("TERMINAL_CWD", "").strip()
-    if raw:
-        expanded = os.path.expanduser(raw)
+    from agent.runtime_cwd import resolve_tool_cwd
+    resolved = resolve_tool_cwd()
+    if resolved:
+        expanded = os.path.expanduser(resolved)
         if os.path.isdir(expanded):
             return expanded
     here = os.getcwd()
