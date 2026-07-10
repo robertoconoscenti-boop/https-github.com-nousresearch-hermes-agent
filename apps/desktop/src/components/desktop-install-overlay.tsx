@@ -4,6 +4,7 @@ import { BrandMark } from '@/components/brand-mark'
 import { Button } from '@/components/ui/button'
 import { Codicon } from '@/components/ui/codicon'
 import { ErrorIcon } from '@/components/ui/error-state'
+import { Input } from '@/components/ui/input'
 import { Loader } from '@/components/ui/loader'
 import { LogView } from '@/components/ui/log-view'
 import type {
@@ -11,10 +12,12 @@ import type {
   DesktopBootstrapStageDescriptor,
   DesktopBootstrapStageResult,
   DesktopBootstrapStageState,
-  DesktopBootstrapState
+  DesktopBootstrapState,
+  DesktopConnectionProbeResult
 } from '@/global'
 import { useI18n } from '@/i18n'
-import { ChevronDown, ChevronRight, iconSize } from '@/lib/icons'
+import { deriveRemoteAuthProviderShape } from '@/lib/desktop-remote-auth'
+import { AlertCircle, Check, ChevronDown, ChevronRight, Globe, iconSize, Loader2, LogIn, Monitor } from '@/lib/icons'
 import { capitalize } from '@/lib/text'
 import { cn } from '@/lib/utils'
 
@@ -54,6 +57,9 @@ interface StageRowProps {
   result: DesktopBootstrapStageResult | undefined
   now: number
 }
+
+type AuthMode = 'oauth' | 'token'
+type ProbeStatus = 'idle' | 'probing' | 'done' | 'error'
 
 function formatStageName(name: string): string {
   // 'system-packages' -> 'System packages'; 'uv' stays 'uv'
@@ -154,6 +160,280 @@ function StageRow({ descriptor, result, now }: StageRowProps) {
   )
 }
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err || 'Unknown error')
+}
+
+function FirstRunRemoteForm({ onBack }: { onBack: () => void }) {
+  const { t } = useI18n()
+  const copy = t.install
+  const [remoteUrl, setRemoteUrl] = useState('')
+  const [remoteToken, setRemoteToken] = useState('')
+  const [probeStatus, setProbeStatus] = useState<ProbeStatus>('idle')
+  const [probe, setProbe] = useState<DesktopConnectionProbeResult | null>(null)
+  const [oauthConnected, setOauthConnected] = useState(false)
+  const [signingIn, setSigningIn] = useState(false)
+  const [testing, setTesting] = useState(false)
+  const [applying, setApplying] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [success, setSuccess] = useState<string | null>(null)
+  const [testOk, setTestOk] = useState(false)
+  const probeSeq = useRef(0)
+
+  const trimmedUrl = remoteUrl.trim()
+
+  useEffect(() => {
+    setError(null)
+    setSuccess(null)
+    setTestOk(false)
+  }, [trimmedUrl, remoteToken, oauthConnected])
+
+  useEffect(() => {
+    if (!trimmedUrl || !/^https?:\/\//i.test(trimmedUrl)) {
+      setProbeStatus('idle')
+      setProbe(null)
+      setOauthConnected(false)
+      return
+    }
+
+    const desktop = window.hermesDesktop
+
+    if (!desktop?.probeConnectionConfig) {
+      return
+    }
+
+    const seq = ++probeSeq.current
+    setProbeStatus('probing')
+
+    const timer = window.setTimeout(() => {
+      desktop
+        .probeConnectionConfig(trimmedUrl)
+        .then(result => {
+          if (seq !== probeSeq.current) {
+            return
+          }
+
+          setProbe(result)
+          setProbeStatus(result.reachable ? 'done' : 'error')
+          if (result.reachable && result.authMode !== 'oauth') {
+            setOauthConnected(false)
+          }
+        })
+        .catch(err => {
+          if (seq !== probeSeq.current) {
+            return
+          }
+
+          setProbe(null)
+          setProbeStatus('error')
+          setError(errorMessage(err))
+        })
+    }, 500)
+
+    return () => window.clearTimeout(timer)
+  }, [trimmedUrl])
+
+  const authMode: AuthMode = probeStatus === 'done' && probe?.authMode === 'oauth' ? 'oauth' : 'token'
+  const authResolved = probeStatus === 'done' && probe?.authMode !== 'unknown'
+  const authProviderShape = deriveRemoteAuthProviderShape(probe?.providers, copy.identityProvider)
+  const { isPassword: isPasswordProvider, providerLabel } = authProviderShape
+  const canRetryProbe = Boolean(trimmedUrl && probeStatus === 'error')
+  const canTest = Boolean(
+    trimmedUrl && (canRetryProbe || (authResolved && (authMode === 'oauth' ? oauthConnected : remoteToken.trim())))
+  )
+
+  const payload = () => ({
+    mode: 'remote' as const,
+    remoteAuthMode: authMode,
+    remoteToken: authMode === 'token' ? remoteToken.trim() || undefined : undefined,
+    remoteUrl: trimmedUrl
+  })
+
+  const signIn = async () => {
+    if (!trimmedUrl) {
+      setError(copy.enterUrlFirst)
+      return
+    }
+
+    setSigningIn(true)
+    setError(null)
+
+    try {
+      const result = await window.hermesDesktop.oauthLoginConnectionConfig(trimmedUrl)
+      setOauthConnected(Boolean(result.connected))
+      if (!result.connected) {
+        setError(copy.signInIncomplete)
+      }
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setSigningIn(false)
+    }
+  }
+
+  const testRemote = async () => {
+    if (!canTest) {
+      setError(authMode === 'oauth' ? copy.incompleteSignInTest : copy.incompleteTokenTest)
+      return
+    }
+
+    setTesting(true)
+    setError(null)
+    setSuccess(null)
+    setTestOk(false)
+
+    try {
+      if (!authResolved) {
+        const result = await window.hermesDesktop.probeConnectionConfig(trimmedUrl)
+        setProbe(result)
+        setProbeStatus(result.reachable ? 'done' : 'error')
+        setError(result.reachable && result.authMode !== 'unknown' ? null : result.error || copy.probeError)
+        return
+      }
+
+      const result = await window.hermesDesktop.testConnectionConfig(payload())
+      setSuccess(copy.testSucceeded(result.baseUrl, result.version ?? undefined))
+      setTestOk(true)
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const applyRemote = async () => {
+    if (!testOk) {
+      return
+    }
+
+    setApplying(true)
+    setError(null)
+
+    try {
+      await window.hermesDesktop.applyConnectionConfig(payload())
+    } catch (err) {
+      setError(errorMessage(err))
+      setApplying(false)
+    }
+  }
+
+  return (
+    <div className="fixed inset-0 z-[1400] flex items-center justify-center bg-background/90 p-4 backdrop-blur-md">
+      <div className="flex w-full max-w-xl flex-col rounded-xl border border-(--stroke-nous) bg-card p-8 shadow-nous">
+        <div className="flex items-start gap-4">
+          <BrandMark className="size-11 shrink-0" />
+          <div className="min-w-0">
+            <h2 className="text-xl font-semibold tracking-tight">{copy.remoteSetupTitle}</h2>
+            <p className="mt-1.5 text-sm text-muted-foreground">{copy.remoteSetupDesc}</p>
+          </div>
+        </div>
+
+        <div className="mt-6 grid gap-4">
+          <label className="grid gap-1.5">
+            <span className="text-xs font-medium text-muted-foreground">{copy.remoteUrlTitle}</span>
+            <Input
+              autoComplete="url"
+              disabled={applying}
+              onChange={event => setRemoteUrl(event.target.value)}
+              placeholder={copy.remoteUrlPlaceholder}
+              value={remoteUrl}
+            />
+            <span className="text-xs text-muted-foreground">{copy.remoteUrlDesc}</span>
+          </label>
+
+          {probeStatus === 'probing' ? (
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <Loader2 className="size-4 animate-spin" />
+              {copy.probing}
+            </div>
+          ) : null}
+
+          {probeStatus === 'error' ? (
+            <div className="flex items-start gap-2 text-sm text-destructive">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <span>{probe?.error || copy.probeError}</span>
+            </div>
+          ) : null}
+
+          {authResolved && authMode === 'oauth' ? (
+            <div className="rounded-md border border-(--ui-stroke-tertiary) p-3">
+              <div className="flex items-center justify-between gap-3">
+                <div>
+                  <div className="text-sm font-medium">{copy.authTitle}</div>
+                  <p className="mt-1 text-xs text-muted-foreground">
+                    {oauthConnected ? copy.authSignedIn : copy.authNeedsOauth(providerLabel)}
+                  </p>
+                </div>
+                {oauthConnected ? (
+                  <div className="flex items-center gap-1.5 text-sm text-primary">
+                    <Check className="size-4" />
+                    {copy.connected}
+                  </div>
+                ) : (
+                  <Button disabled={signingIn || applying} onClick={() => void signIn()} size="sm">
+                    {signingIn ? <Loader2 className="size-4 animate-spin" /> : <LogIn className="size-4" />}
+                    {isPasswordProvider ? copy.signIn : copy.signInWith(providerLabel)}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ) : null}
+
+          {authResolved && authMode === 'token' ? (
+            <label className="grid gap-1.5">
+              <span className="text-xs font-medium text-muted-foreground">{copy.tokenTitle}</span>
+              <Input
+                autoComplete="off"
+                disabled={applying}
+                onChange={event => setRemoteToken(event.target.value)}
+                placeholder={copy.pasteSessionToken}
+                type="password"
+                value={remoteToken}
+              />
+              <span className="text-xs text-muted-foreground">{copy.tokenDesc}</span>
+            </label>
+          ) : null}
+
+          {error ? (
+            <div className="flex items-start gap-2 text-sm text-destructive">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <span>{error}</span>
+            </div>
+          ) : null}
+
+          {success ? (
+            <div className="flex items-center gap-2 text-sm text-primary">
+              <Check className="size-4" />
+              <span>{success}</span>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="mt-7 flex flex-wrap items-center justify-between gap-3">
+          <Button disabled={applying} onClick={onBack} size="sm" variant="ghost">
+            {copy.backToSetup}
+          </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              disabled={testing || applying || !canTest}
+              onClick={() => void testRemote()}
+              size="sm"
+              variant="secondary"
+            >
+              {testing ? <Loader2 className="size-4 animate-spin" /> : null}
+              {copy.testConnection}
+            </Button>
+            <Button disabled={applying || !testOk} onClick={() => void applyRemote()} size="sm">
+              {applying ? <Loader2 className="size-4 animate-spin" /> : null}
+              {copy.applyRemote}
+            </Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
 const EMPTY_STATE: DesktopBootstrapState = {
   active: false,
   manifest: null,
@@ -162,10 +442,28 @@ const EMPTY_STATE: DesktopBootstrapState = {
   log: [],
   startedAt: null,
   completedAt: null,
+  setupChoice: null,
   unsupportedPlatform: null
 }
 
 function applyEvent(state: DesktopBootstrapState, ev: DesktopBootstrapEvent): DesktopBootstrapState {
+  if (ev.type === 'setup-choice') {
+    return {
+      ...state,
+      active: false,
+      manifest: null,
+      stages: {},
+      error: null,
+      setupChoice: ev.active
+        ? {
+            platform: ev.platform || state.setupChoice?.platform || 'unknown',
+            activeRoot: ev.activeRoot || state.setupChoice?.activeRoot || ''
+          }
+        : null,
+      unsupportedPlatform: null
+    }
+  }
+
   if (ev.type === 'manifest') {
     const stages: Record<string, DesktopBootstrapStageResult> = {}
 
@@ -179,6 +477,7 @@ function applyEvent(state: DesktopBootstrapState, ev: DesktopBootstrapEvent): De
       manifest: { type: 'manifest', stages: ev.stages, protocolVersion: ev.protocolVersion },
       stages,
       error: null,
+      setupChoice: null,
       startedAt: state.startedAt || Date.now()
     }
   }
@@ -218,13 +517,14 @@ function applyEvent(state: DesktopBootstrapState, ev: DesktopBootstrapEvent): De
   }
 
   if (ev.type === 'failed') {
-    return { ...state, active: false, error: ev.error || 'unknown error' }
+    return { ...state, active: false, error: ev.error || 'unknown error', setupChoice: null }
   }
 
   if (ev.type === 'unsupported-platform') {
     return {
       ...state,
       active: false,
+      setupChoice: null,
       unsupportedPlatform: {
         platform: ev.platform,
         activeRoot: ev.activeRoot,
@@ -245,6 +545,9 @@ export function DesktopInstallOverlay({ enabled = true }: DesktopInstallOverlayP
   const [logOpen, setLogOpen] = useState(false)
   const [copied, setCopied] = useState(false)
   const [cancelling, setCancelling] = useState(false)
+  const [remoteOpen, setRemoteOpen] = useState(false)
+  const [localStarting, setLocalStarting] = useState(false)
+  const [localStartError, setLocalStartError] = useState<string | null>(null)
   const [now, setNow] = useState(() => Date.now())
   const logEndRef = useRef<HTMLDivElement | null>(null)
 
@@ -331,11 +634,88 @@ export function DesktopInstallOverlay({ enabled = true }: DesktopInstallOverlayP
       return true
     }
 
+    if (state.setupChoice) {
+      return true
+    }
+
     return false
-  }, [enabled, state.active, state.error, state.unsupportedPlatform])
+  }, [enabled, state.active, state.error, state.setupChoice, state.unsupportedPlatform])
 
   if (!shouldShow) {
     return null
+  }
+
+  if (remoteOpen) {
+    return <FirstRunRemoteForm onBack={() => setRemoteOpen(false)} />
+  }
+
+  if (state.setupChoice) {
+    return (
+      <div className="fixed inset-0 z-[1400] flex items-center justify-center bg-background/90 p-4 backdrop-blur-md">
+        <div className="w-full max-w-2xl rounded-xl border border-(--stroke-nous) bg-card p-8 shadow-nous">
+          <div className="flex items-start gap-4">
+            <BrandMark className="size-11 shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-xl font-semibold tracking-tight">{copy.setupChoiceTitle}</h2>
+              <p className="mt-1.5 text-sm text-muted-foreground">{copy.setupChoiceDesc}</p>
+            </div>
+          </div>
+
+          <div className="mt-6 grid gap-3 sm:grid-cols-2">
+            <button
+              className="rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) p-4 text-left transition hover:bg-(--chrome-action-hover)"
+              onClick={() => setRemoteOpen(true)}
+              type="button"
+            >
+              <div className="flex items-center gap-2 text-sm font-medium">
+                <Globe className="size-4 text-muted-foreground" />
+                <span>{copy.connectExistingTitle}</span>
+              </div>
+              <p className="mt-2 text-sm leading-5 text-muted-foreground">{copy.connectExistingDesc}</p>
+            </button>
+
+            <button
+              className="rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-bg-quinary) p-4 text-left transition hover:bg-(--chrome-action-hover) disabled:cursor-wait disabled:opacity-60"
+              disabled={localStarting}
+              onClick={async () => {
+                setLocalStarting(true)
+                setLocalStartError(null)
+
+                try {
+                  await window.hermesDesktop?.continueBootstrapLocal?.()
+                } catch (err) {
+                  setLocalStartError(errorMessage(err))
+                  setLocalStarting(false)
+                }
+              }}
+              type="button"
+            >
+              <div className="flex items-center gap-2 text-sm font-medium">
+                {localStarting ? (
+                  <Loader2 className="size-4 animate-spin text-muted-foreground" />
+                ) : (
+                  <Monitor className="size-4 text-muted-foreground" />
+                )}
+                <span>{copy.installLocalTitle}</span>
+              </div>
+              <p className="mt-2 text-sm leading-5 text-muted-foreground">{copy.installLocalDesc}</p>
+            </button>
+          </div>
+
+          {localStartError ? (
+            <div className="mt-4 flex items-start gap-2 text-sm text-destructive">
+              <AlertCircle className="mt-0.5 size-4 shrink-0" />
+              <span>{localStartError}</span>
+            </div>
+          ) : null}
+
+          <div className="mt-6 text-xs text-muted-foreground">
+            {copy.installTo}{' '}
+            <code className="font-mono text-(--ui-text-secondary)">{state.setupChoice.activeRoot}</code>
+          </div>
+        </div>
+      </div>
+    )
   }
 
   // Unsupported-platform branch: macOS/Linux packaged builds hit this when
@@ -383,9 +763,15 @@ export function DesktopInstallOverlay({ enabled = true }: DesktopInstallOverlayP
             <span className="text-xs text-muted-foreground">
               {copy.installTo} <code className="font-mono text-(--ui-text-secondary)">{ups.activeRoot}</code>
             </span>
-            <Button onClick={() => window.location.reload()} size="sm" variant="default">
-              {copy.retryAfterRun}
-            </Button>
+            <div className="flex items-center gap-2">
+              <Button onClick={() => setRemoteOpen(true)} size="sm" variant="secondary">
+                <Globe className="size-4" />
+                {copy.connectExistingShort}
+              </Button>
+              <Button onClick={() => window.location.reload()} size="sm" variant="default">
+                {copy.retryAfterRun}
+              </Button>
+            </div>
           </div>
         </div>
       </div>
