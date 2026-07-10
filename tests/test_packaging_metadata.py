@@ -468,3 +468,92 @@ def test_security_pins_present_in_mirrored_lazy_features():
         "pyproject extras — the lazy install path would not enforce the "
         "CVE-patched floor:\n  " + "\n  ".join(problems)
     )
+
+
+# ---------------------------------------------------------------------------
+# Ranged mirrored dependency: hindsight-client
+#
+# hindsight-client is the one dependency mirrored across four hand-maintained
+# sources with a *ranged* specifier (>=floor,<cap) rather than an exact pin:
+# the [hindsight] extra in pyproject.toml, the memory.hindsight entry in
+# tools/lazy_deps.py, and the pip_dependencies list in
+# plugins/memory/hindsight/plugin.yaml (the provider also interpolates the same
+# bound at runtime via its _CLIENT_REQUIREMENT constant). The exact-pin lockstep
+# tests above deliberately skip ranges — they compare '==' equality — so this
+# dependency is invisible to them and would drift silently. A cap widened in one
+# source but not another (e.g. pyproject moved to <0.10 while the runtime path
+# still says <0.9, or vice versa) re-opens the >=0.9 install/retain gap the
+# provider guard exists to close. Compare the COMPLETE specifier instead.
+# ---------------------------------------------------------------------------
+
+_HINDSIGHT_DIST = "hindsight-client"
+
+
+def _specifier_of(specs, dist):
+    """Return the version specifier for *dist* as an order-insensitive set.
+
+    Clauses are split on ',', whitespace-stripped, and collected into a
+    frozenset so '>=0.8.4,<0.9' compares equal to '<0.9, >=0.8.4'. Returns
+    None when *dist* is absent from *specs*.
+    """
+    canon = _canonical(dist)
+    for spec in specs:
+        name = _distribution_name(spec)  # already lowercased, PEP 508 aware
+        if _canonical(name) != canon:
+            continue
+        no_marker = spec.split(";", 1)[0]  # drop environment markers
+        # strip the leading "name" and optional "[extra]" prefix, leaving the
+        # version clauses (">=0.8.4,<0.9").
+        version_part = re.sub(
+            r"^\s*[A-Za-z0-9][A-Za-z0-9._-]*(?:\[[^\]]*\])?\s*", "", no_marker
+        )
+        clauses = [c.replace(" ", "") for c in version_part.split(",") if c.strip()]
+        return frozenset(clauses)
+    return None
+
+
+def _plugin_yaml_pip_deps():
+    """Extract the quoted requirement strings from the hindsight plugin.yaml.
+
+    plugin.yaml's ``pip_dependencies`` is a plain YAML list of quoted specs;
+    a narrow regex avoids adding a PyYAML dependency to this packaging test.
+    """
+    text = (
+        REPO_ROOT / "plugins" / "memory" / "hindsight" / "plugin.yaml"
+    ).read_text(encoding="utf-8")
+    return re.findall(r'^\s*-\s*["\']([^"\']+)["\']', text, flags=re.MULTILINE)
+
+
+def test_hindsight_client_specifier_is_consistent_across_mirrors():
+    """The ranged hindsight-client requirement must be identical everywhere.
+
+    Extends the exact-pin lockstep guards to the one mirrored dependency that
+    uses a range, so a widened/narrowed bound in any single source fails here
+    instead of silently diverging the resolver install from the provider's
+    runtime install path.
+    """
+    pyproject_extras = tomllib.loads(
+        (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    )["project"]["optional-dependencies"]
+    pyproject = _specifier_of(pyproject_extras.get("hindsight", []), _HINDSIGHT_DIST)
+    lazy = _specifier_of(
+        _lazy_deps_by_feature().get("memory.hindsight", []), _HINDSIGHT_DIST
+    )
+    plugin = _specifier_of(_plugin_yaml_pip_deps(), _HINDSIGHT_DIST)
+
+    assert pyproject, "hindsight-client missing from the [hindsight] extra in pyproject.toml"
+    assert lazy, "hindsight-client missing from memory.hindsight in tools/lazy_deps.py"
+    assert plugin, "hindsight-client missing from plugins/memory/hindsight/plugin.yaml"
+
+    # It must remain a real bounded range, not decay back to a bare floor.
+    assert any(c.startswith("<") for c in pyproject), (
+        f"hindsight-client in pyproject lost its upper bound: {sorted(pyproject)}"
+    )
+
+    assert pyproject == lazy == plugin, (
+        "hindsight-client requirement drifted across its mirrors — keep the "
+        "bounded spec in lockstep:\n"
+        f"  pyproject [hindsight]: {sorted(pyproject)}\n"
+        f"  tools/lazy_deps.py:    {sorted(lazy)}\n"
+        f"  plugin.yaml:           {sorted(plugin)}"
+    )

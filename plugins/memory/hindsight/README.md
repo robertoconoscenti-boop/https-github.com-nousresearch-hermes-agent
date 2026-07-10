@@ -144,4 +144,4 @@ Available in `hybrid` and `tools` memory modes:
 
 ## Client Version
 
-Requires `hindsight-client >= 0.8.4`. The plugin auto-upgrades on session start if an older version is detected.
+Requires `hindsight-client >=0.8.4,<0.9`. The plugin re-pins the client into that range on session start if an out-of-range version (below the floor or at/above the cap) is installed.
