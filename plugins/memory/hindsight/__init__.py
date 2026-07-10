@@ -676,10 +676,11 @@ class HindsightMemoryProvider(MemoryProvider):
         self._parent_session_id = ""
         self._document_id = ""
 
-        # Tags
+        # Tags / recall routing
         self._tags: list[str] | None = None
         self._recall_tags: list[str] | None = None
         self._recall_tags_match = "any"
+        self._recall_routes: dict[str, dict[str, Any]] = {}
 
         # Retain controls
         self._auto_retain = True
@@ -995,6 +996,7 @@ class HindsightMemoryProvider(MemoryProvider):
             {"key": "retain_assistant_prefix", "description": "Label used before assistant turns in retained transcripts", "default": "Assistant"},
             {"key": "recall_tags", "description": "Tags to filter when searching memories (comma-separated)", "default": ""},
             {"key": "recall_tags_match", "description": "Tag matching mode for recall", "default": "any", "choices": ["any", "all", "any_strict", "all_strict"]},
+            {"key": "recall_routes", "description": "Optional JSON object mapping route names to context signals (chat_ids, chat_names, keywords) and positive recall tags. Exact chat ID wins over chat name, which wins over query keyword.", "default": ""},
             {"key": "recall_types", "description": "Fact types to surface on recall — applies to both auto-recall and the hindsight_recall tool (comma-separated or list). Defaults to observation-only — observations are Hindsight's consolidated, deduplicated, evidence-grounded knowledge layer; raw world/experience facts are the supporting evidence observations already summarize. Set to e.g. 'observation,world,experience' to also include raw facts.", "default": "observation"},
             {"key": "auto_recall", "description": "Automatically recall memories before each turn", "default": True},
             {"key": "auto_retain", "description": "Automatically retain conversation turns", "default": True},
@@ -1320,6 +1322,18 @@ class HindsightMemoryProvider(MemoryProvider):
         )
         self._recall_tags = self._config.get("recall_tags") or None
         self._recall_tags_match = self._config.get("recall_tags_match", "any")
+        raw_routes = self._config.get("recall_routes") or {}
+        if isinstance(raw_routes, str):
+            try:
+                raw_routes = json.loads(raw_routes)
+            except (TypeError, ValueError):
+                logger.warning("Ignoring invalid Hindsight recall_routes JSON")
+                raw_routes = {}
+        self._recall_routes = (
+            {str(name): route for name, route in raw_routes.items() if isinstance(route, dict)}
+            if isinstance(raw_routes, dict)
+            else {}
+        )
         self._retain_source = str(
             self._config.get("retain_source") or os.environ.get("HINDSIGHT_RETAIN_SOURCE", "")
         ).strip()
@@ -1441,6 +1455,76 @@ class HindsightMemoryProvider(MemoryProvider):
             t = threading.Thread(target=_start_daemon, daemon=True, name="hindsight-daemon-start")
             t.start()
 
+    @staticmethod
+    def _route_signal_values(value: Any) -> list[str]:
+        """Normalize a route signal without adding provider-specific policy."""
+        if isinstance(value, str):
+            return [value]
+        if isinstance(value, (list, tuple, set)):
+            return [str(item) for item in value]
+        return []
+
+    def _select_recall_route(self, query: str = "") -> tuple[str, dict[str, Any]] | None:
+        """Select one route using deterministic context-signal precedence.
+
+        Exact chat ID wins over exact case-insensitive chat name, followed by a
+        case-insensitive query keyword. Ties use configuration order.
+        """
+        if not self._recall_routes:
+            return None
+
+        chat_id = str(self._chat_id or "").strip()
+        chat_name = str(self._chat_name or "").strip().casefold()
+        query_text = str(query or "").casefold()
+
+        for route_name, route in self._recall_routes.items():
+            ids = {value.strip() for value in self._route_signal_values(route.get("chat_ids"))}
+            if chat_id and chat_id in ids:
+                return route_name, route
+
+        for route_name, route in self._recall_routes.items():
+            names = {
+                value.strip().casefold()
+                for value in self._route_signal_values(route.get("chat_names"))
+            }
+            if chat_name and chat_name in names:
+                return route_name, route
+
+        for route_name, route in self._recall_routes.items():
+            keywords = self._route_signal_values(route.get("keywords"))
+            if any(
+                keyword.strip() and keyword.strip().casefold() in query_text
+                for keyword in keywords
+            ):
+                return route_name, route
+        return None
+
+    def _build_recall_kwargs(
+        self,
+        query: str,
+        *,
+        route: tuple[str, dict[str, Any]] | None = None,
+    ) -> tuple[dict[str, Any], str | None]:
+        """Build recall arguments, overriding only positive tags on a match."""
+        selected = route if route is not None else self._select_recall_route(query)
+        route_name = selected[0] if selected else None
+        route_config = selected[1] if selected else {}
+
+        recall_kwargs: dict[str, Any] = {
+            "bank_id": self._bank_id,
+            "query": query,
+            "budget": self._budget,
+            "max_tokens": self._recall_max_tokens,
+        }
+        tags = route_config.get("tags") or self._recall_tags
+        tags_match = route_config.get("tags_match") or self._recall_tags_match
+        if tags:
+            recall_kwargs["tags"] = _normalize_retain_tags(tags)
+            recall_kwargs["tags_match"] = str(tags_match)
+        if self._recall_types:
+            recall_kwargs["types"] = self._recall_types
+        return recall_kwargs, route_name
+
     def system_prompt_block(self) -> str:
         if self._memory_mode == "context":
             return (
@@ -1491,7 +1575,8 @@ class HindsightMemoryProvider(MemoryProvider):
         if self._shutting_down.is_set():
             logger.debug("Prefetch: skipped (shutting down)")
             return
-        # Truncate query to max chars
+        # Select against the full query, then preserve the existing request cap.
+        selected_route = self._select_recall_route(query)
         if self._recall_max_input_chars and len(query) > self._recall_max_input_chars:
             query = query[:self._recall_max_input_chars]
 
@@ -1502,17 +1587,11 @@ class HindsightMemoryProvider(MemoryProvider):
                     resp = self._run_hindsight_operation(lambda client: client.areflect(bank_id=self._bank_id, query=query, budget=self._budget))
                     text = resp.text or ""
                 else:
-                    recall_kwargs: dict = {
-                        "bank_id": self._bank_id, "query": query,
-                        "budget": self._budget, "max_tokens": self._recall_max_tokens,
-                    }
-                    if self._recall_tags:
-                        recall_kwargs["tags"] = self._recall_tags
-                        recall_kwargs["tags_match"] = self._recall_tags_match
-                    if self._recall_types:
-                        recall_kwargs["types"] = self._recall_types
-                    logger.debug("Prefetch: calling recall (bank=%s, query_len=%d, budget=%s)",
-                                 self._bank_id, len(query), self._budget)
+                    recall_kwargs, route_name = self._build_recall_kwargs(
+                        query, route=selected_route
+                    )
+                    logger.debug("Prefetch: calling recall (bank=%s, query_len=%d, budget=%s, route=%s)",
+                                 self._bank_id, len(query), self._budget, route_name)
                     resp = self._run_hindsight_operation(lambda client: client.arecall(**recall_kwargs))
                     num_results = len(resp.results) if resp.results else 0
                     logger.debug("Prefetch: recall returned %d results", num_results)
@@ -1731,17 +1810,9 @@ class HindsightMemoryProvider(MemoryProvider):
             if not query:
                 return tool_error("Missing required parameter: query")
             try:
-                recall_kwargs: dict = {
-                    "bank_id": self._bank_id, "query": query, "budget": self._budget,
-                    "max_tokens": self._recall_max_tokens,
-                }
-                if self._recall_tags:
-                    recall_kwargs["tags"] = self._recall_tags
-                    recall_kwargs["tags_match"] = self._recall_tags_match
-                if self._recall_types:
-                    recall_kwargs["types"] = self._recall_types
-                logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s",
-                             self._bank_id, len(query), self._budget)
+                recall_kwargs, route_name = self._build_recall_kwargs(query)
+                logger.debug("Tool hindsight_recall: bank=%s, query_len=%d, budget=%s, route=%s",
+                             self._bank_id, len(query), self._budget, route_name)
                 resp = self._run_hindsight_operation(lambda client: client.arecall(**recall_kwargs))
                 num_results = len(resp.results) if resp.results else 0
                 logger.debug("Tool hindsight_recall: %d results", num_results)
