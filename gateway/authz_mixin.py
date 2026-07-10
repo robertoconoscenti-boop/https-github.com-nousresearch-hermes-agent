@@ -18,6 +18,7 @@ import time -> no import cycle. The lazy import preserves the exact logger name
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from typing import Optional
 
 from gateway.config import Platform
@@ -26,6 +27,23 @@ from gateway.whatsapp_identity import (
     expand_whatsapp_aliases as _expand_whatsapp_auth_aliases,
     normalize_whatsapp_identifier as _normalize_whatsapp_identifier,
 )
+
+
+def _getenv(name: str, default: Optional[str] = None) -> Optional[str]:
+    """Read an authz env var through the active profile secret scope.
+
+    Mirrors ``gateway.config._getenv`` / ``hermes_cli.runtime_provider._getenv``:
+    under a multiplexed profile's secret scope (installed by
+    ``_profile_runtime_scope``), read that profile's own ``.env`` value
+    instead of the process-global ``os.environ`` — which in a multiplexer
+    holds whichever profile started the process. Outside any scope
+    (single-profile gateways), behavior is unchanged.
+    """
+    from agent.secret_scope import current_secret_scope, get_secret
+    if current_secret_scope() is not None:
+        val = get_secret(name, None)
+        return val if val is not None else default
+    return os.environ.get(name, default)
 
 
 class GatewayAuthorizationMixin:
@@ -261,6 +279,33 @@ class GatewayAuthorizationMixin:
             return per_profile[profile]
         return getattr(self, "pairing_store", None)
 
+    def _profile_scope_for(self, profile: Optional[str]):
+        """Enter the named profile's secret scope for one authz decision.
+
+        Multiplexed gateways serve every profile from one process; without
+        this, an authz check for a secondary profile's message would read
+        allowlist env vars from the *active* profile's ``.env`` (loaded into
+        process-global ``os.environ`` at startup) instead of its own — the
+        same class of bug ``_profile_runtime_scope`` fixes for credentials
+        and ``_pairing_store_for`` (above) fixes for pairing whitelists.
+
+        No-op (``nullcontext``) for single-profile gateways, mirroring the
+        same ``if multiplex_profiles: with _profile_runtime_scope(...)`` guard
+        already used elsewhere in the gateway (e.g. ``_run_agent``) — zero
+        behavior or performance change when multiplexing is off.
+        """
+        if not getattr(getattr(self, "config", None), "multiplex_profiles", False):
+            return nullcontext()
+        from gateway.run import _profile_runtime_scope
+        from hermes_cli.profiles import get_active_profile_name, get_profile_dir
+        try:
+            name = (profile or "").strip() or get_active_profile_name() or "default"
+            profile_home = get_profile_dir(name)
+        except Exception:
+            from hermes_constants import get_hermes_home
+            profile_home = get_hermes_home()
+        return _profile_runtime_scope(profile_home)
+
     def _is_user_authorized(self, source: SessionSource) -> bool:
         """
         Check if a user is authorized to use the bot.
@@ -314,6 +359,18 @@ class GatewayAuthorizationMixin:
         ):
             return True
 
+        with self._profile_scope_for(source.profile):
+            return self._is_user_authorized_scoped(source)
+
+    def _is_user_authorized_scoped(self, source: SessionSource) -> bool:
+        """Env-allowlist / pairing identity checks for ``_is_user_authorized``.
+
+        Runs inside the routed profile's secret scope (entered by the caller
+        via ``_profile_scope_for``) so ``_getenv`` resolves *this* profile's
+        allowlist vars instead of the process-global ones. Split out of
+        ``_is_user_authorized`` only for that scope entry — the logic below
+        is unchanged.
+        """
         user_id = source.user_id
 
         # Telegram (and similar) authorize entire group/forum/channel chats
@@ -332,7 +389,7 @@ class GatewayAuthorizationMixin:
                 Platform.QQBOT: "QQ_GROUP_ALLOWED_USERS",
             }.get(source.platform, "")
             if chat_allowlist_env:
-                raw_chat_allowlist = os.getenv(chat_allowlist_env, "").strip()
+                raw_chat_allowlist = _getenv(chat_allowlist_env, "").strip()
                 if raw_chat_allowlist:
                     allowed_group_ids = {
                         cid.strip()
@@ -356,7 +413,7 @@ class GatewayAuthorizationMixin:
         }
         if getattr(source, "is_bot", False):
             allow_bots_var = platform_allow_bots_map.get(source.platform)
-            if allow_bots_var and os.getenv(allow_bots_var, "none").lower().strip() in {"mentions", "all"}:
+            if allow_bots_var and _getenv(allow_bots_var, "none").lower().strip() in {"mentions", "all"}:
                 return True
 
         if not user_id:
@@ -425,7 +482,7 @@ class GatewayAuthorizationMixin:
 
         # Per-platform allow-all flag (e.g., DISCORD_ALLOW_ALL_USERS=true)
         platform_allow_all_var = platform_allow_all_map.get(source.platform, "")
-        if platform_allow_all_var and os.getenv(platform_allow_all_var, "").lower() in {"true", "1", "yes"}:
+        if platform_allow_all_var and _getenv(platform_allow_all_var, "").lower() in {"true", "1", "yes"}:
             return True
 
         # Adapter-verified role auth: the Discord adapter already confirmed the
@@ -456,13 +513,13 @@ class GatewayAuthorizationMixin:
             return True
 
         # Check platform-specific and global allowlists
-        platform_allowlist = os.getenv(platform_env_map.get(source.platform, ""), "").strip()
+        platform_allowlist = _getenv(platform_env_map.get(source.platform, ""), "").strip()
         group_user_allowlist = ""
         group_chat_allowlist = ""
         if source.chat_type in {"group", "forum"}:
-            group_user_allowlist = os.getenv(platform_group_user_env_map.get(source.platform, ""), "").strip()
-            group_chat_allowlist = os.getenv(platform_group_chat_env_map.get(source.platform, ""), "").strip()
-        global_allowlist = os.getenv("GATEWAY_ALLOWED_USERS", "").strip()
+            group_user_allowlist = _getenv(platform_group_user_env_map.get(source.platform, ""), "").strip()
+            group_chat_allowlist = _getenv(platform_group_chat_env_map.get(source.platform, ""), "").strip()
+        global_allowlist = _getenv("GATEWAY_ALLOWED_USERS", "").strip()
 
         if not platform_allowlist and not group_user_allowlist and not group_chat_allowlist and not global_allowlist:
             # No env allowlist configured. Adapters that own their own
@@ -511,7 +568,7 @@ class GatewayAuthorizationMixin:
                 if effective_policy == "allowlist":
                     return True
             # No allowlists configured -- check global allow-all flag
-            return os.getenv("GATEWAY_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}
+            return _getenv("GATEWAY_ALLOW_ALL_USERS", "").lower() in {"true", "1", "yes"}
 
         # Telegram can optionally authorize group traffic by chat ID.
         # Keep this separate from TELEGRAM_GROUP_ALLOWED_USERS, which gates
@@ -628,6 +685,22 @@ class GatewayAuthorizationMixin:
            and a potential info-leak. (#9337)
         6. No allowlist and no explicit config → ``"pair"`` (open-gateway default).
         """
+        with self._profile_scope_for(profile):
+            return self._get_unauthorized_dm_behavior_scoped(platform, profile=profile)
+
+    def _get_unauthorized_dm_behavior_scoped(
+        self,
+        platform: Optional[Platform],
+        *,
+        profile: Optional[str] = None,
+    ) -> str:
+        """Env-allowlist checks for ``_get_unauthorized_dm_behavior``.
+
+        Runs inside the routed profile's secret scope (entered by the caller
+        via ``_profile_scope_for``) so ``_getenv`` resolves *this* profile's
+        allowlist vars instead of the process-global ones. Split out only for
+        that scope entry — the logic below is unchanged.
+        """
         config = getattr(self, "config", None)
 
         # Check for an explicit per-platform override first.
@@ -698,13 +771,13 @@ class GatewayAuthorizationMixin:
                 ),
                 Platform.QQBOT: ("QQ_GROUP_ALLOWED_USERS",),
             }
-            if os.getenv(platform_env_map.get(platform, ""), "").strip():
+            if _getenv(platform_env_map.get(platform, ""), "").strip():
                 return "ignore"
             for env_key in platform_group_env_map.get(platform, ()):
-                if os.getenv(env_key, "").strip():
+                if _getenv(env_key, "").strip():
                     return "ignore"
 
-        if os.getenv("GATEWAY_ALLOWED_USERS", "").strip():
+        if _getenv("GATEWAY_ALLOWED_USERS", "").strip():
             return "ignore"
 
         return "pair"
