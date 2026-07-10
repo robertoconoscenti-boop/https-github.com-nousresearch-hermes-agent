@@ -1156,20 +1156,24 @@ class HonchoSessionManager:
             # Also query the target peer's self-scope directly. This covers
             # conclusions written from the target peer's own perspective
             # (target observing target) in addition to the default assistant
-            # perspective (assistant observing target).
-            try:
-                self_ctx = self._fetch_peer_context(
-                    target_peer_id,
-                    search_query=query,
-                    target=target_peer_id,
-                )
-                if self_ctx["representation"]:
-                    parts.append(self_ctx["representation"])
-                self_card = self_ctx["card"] or []
-                if self_card:
-                    parts.append("\n".join(f"- {f}" for f in self_card))
-            except Exception as e:
-                logger.debug("Honcho self-scope search failed: %s", e)
+            # perspective (assistant observing target). If the requested target
+            # is the observer itself (for example peer="ai"), the first fetch
+            # already read that self-scope; fetching again would duplicate the
+            # same representation/card in the returned context.
+            if target_peer_id != observer_peer_id:
+                try:
+                    self_ctx = self._fetch_peer_context(
+                        target_peer_id,
+                        search_query=query,
+                        target=target_peer_id,
+                    )
+                    if self_ctx["representation"]:
+                        parts.append(self_ctx["representation"])
+                    self_card = self_ctx["card"] or []
+                    if self_card:
+                        parts.append("\n".join(f"- {f}" for f in self_card))
+                except Exception as e:
+                    logger.debug("Honcho self-scope search failed: %s", e)
 
             return "\n\n".join(parts)
         except Exception as e:
