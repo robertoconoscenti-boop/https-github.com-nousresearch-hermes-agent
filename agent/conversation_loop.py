@@ -3448,7 +3448,8 @@ def run_conversation(
                         # Error is purely about the output cap being too large.
                         # Cap output to the available space and retry without
                         # touching context_length or triggering compression.
-                        safe_out = max(1, available_out - 64)  # small safety margin
+                        safety_margin = 256 * (2 ** compression_attempts)  # exponential to outpace per-retry input drift (~65 tok/retry)
+                        safe_out = max(1, available_out - safety_margin)
                         agent._ephemeral_max_output_tokens = safe_out
                         agent._buffer_vprint(
                             f"⚠️  Output cap too large for current prompt — "
