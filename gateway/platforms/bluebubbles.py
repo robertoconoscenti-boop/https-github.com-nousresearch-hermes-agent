@@ -168,7 +168,9 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         )
         if not str(self.webhook_path).startswith("/"):
             self.webhook_path = f"/{self.webhook_path}"
-        self.send_read_receipts = bool(extra.get("send_read_receipts", True))
+        self.send_read_receipts = _bool_setting(
+            extra.get("send_read_receipts"), default=True
+        )
         _require_mention = extra.get("require_mention")
         if _require_mention is None:
             _require_mention = os.getenv("BLUEBUBBLES_REQUIRE_MENTION")
@@ -198,6 +200,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             default=False,
         )
         self._seen_inbound_messages: OrderedDict[str, float] = OrderedDict()
+        self._recent_content_variants: OrderedDict[str, tuple[float, str]] = OrderedDict()
         self._owns_webhook_listener = False
 
     # ------------------------------------------------------------------
@@ -311,7 +314,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     @staticmethod
     def _message_content_dedup_key(
         payload: Dict[str, Any], record: Dict[str, Any], text: str
-    ) -> str:
+    ) -> tuple[str, str]:
         """Best-effort duplicate key for BlueBubbles' duplicate DM webhooks."""
         chat_guid = BlueBubblesAdapter._value(
             record.get("chatGuid"),
@@ -366,9 +369,17 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         text_hash = hashlib.sha256(
             "\u241f".join(content_parts).encode("utf-8", errors="ignore")
         ).hexdigest()
-        return f"recent:{'group' if is_group else 'dm'}:{canonical_chat}:{sender or ''}:{text_hash}"
+        key = f"recent:{'group' if is_group else 'dm'}:{canonical_chat}:{sender or ''}:{text_hash}"
+        variant = (
+            "nested"
+            if chats and not record.get("chatGuid") and not record.get("chatIdentifier")
+            else "top"
+        )
+        return key, variant
 
-    def _is_duplicate_inbound_message(self, *keys: str) -> bool:
+    def _is_duplicate_inbound_message(
+        self, dedup_key: str, content_key: str, content_variant: str
+    ) -> bool:
         now = time.monotonic()
         while self._seen_inbound_messages:
             _, seen_at = next(iter(self._seen_inbound_messages.items()))
@@ -377,20 +388,31 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             self._seen_inbound_messages.popitem(last=False)
 
         duplicate = False
-        for key in keys:
-            if not key:
-                continue
-            ttl = _CONTENT_DEDUP_TTL_SECONDS if key.startswith("recent:") else _DEDUP_TTL_SECONDS
-            if key in self._seen_inbound_messages:
-                seen_at = self._seen_inbound_messages[key]
-                self._seen_inbound_messages.move_to_end(key)
-                self._seen_inbound_messages[key] = now
-                duplicate = duplicate or (now - seen_at <= ttl)
-            else:
-                self._seen_inbound_messages[key] = now
+        if dedup_key:
+            seen_at = self._seen_inbound_messages.get(dedup_key)
+            duplicate = seen_at is not None and now - seen_at <= _DEDUP_TTL_SECONDS
+            if not duplicate:
+                self._seen_inbound_messages[dedup_key] = now
+
+        if content_key:
+            prior = self._recent_content_variants.get(content_key)
+            content_duplicate = bool(
+                prior
+                and now - prior[0] <= _CONTENT_DEDUP_TTL_SECONDS
+                and prior[1] != content_variant
+            )
+            duplicate = duplicate or content_duplicate
+            if not content_duplicate:
+                self._recent_content_variants[content_key] = (now, content_variant)
+                self._recent_content_variants.move_to_end(content_key)
 
         while len(self._seen_inbound_messages) > _DEDUP_MAX_ENTRIES:
             self._seen_inbound_messages.popitem(last=False)
+        while self._recent_content_variants:
+            _, (seen_at, _) = next(iter(self._recent_content_variants.items()))
+            if now - seen_at <= _CONTENT_DEDUP_TTL_SECONDS and len(self._recent_content_variants) <= _DEDUP_MAX_ENTRIES:
+                break
+            self._recent_content_variants.popitem(last=False)
         return duplicate
 
     async def _api_get(self, path: str) -> Dict[str, Any]:
@@ -441,7 +463,15 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 self.client = None
             return False
 
-        listener_started = await self._start_webhook_listener(web)
+        try:
+            listener_started = await self._start_webhook_listener(web)
+        except Exception as exc:
+            logger.error("[bluebubbles] failed to start webhook listener: %s", exc)
+            if self.client:
+                await self.client.aclose()
+                self.client = None
+            self._mark_disconnected()
+            return False
         self._owns_webhook_listener = listener_started
         self._mark_connected()
 
@@ -450,7 +480,10 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             # the local listener. One-shot outbound senders may run while the
             # gateway already owns the same webhook host/port; those senders can
             # still deliver via REST and should not fail on EADDRINUSE.
-            await self._register_webhook()
+            if not await self._register_webhook():
+                logger.error("[bluebubbles] webhook registration failed")
+                await self.disconnect()
+                return False
 
         return True
 
@@ -1238,8 +1271,12 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # --- End attachment handling ---
 
         dedup_key = self._message_dedup_key(payload, record, text)
-        content_dedup_key = self._message_content_dedup_key(payload, record, text)
-        if self._is_duplicate_inbound_message(dedup_key, content_dedup_key):
+        content_dedup_key, content_variant = self._message_content_dedup_key(
+            payload, record, text
+        )
+        if self._is_duplicate_inbound_message(
+            dedup_key, content_dedup_key, content_variant
+        ):
             logger.info("[bluebubbles] duplicate inbound webhook ignored")
             return web.Response(text="ok")
 

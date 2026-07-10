@@ -294,6 +294,10 @@ class TestBlueBubblesHelpers:
         adapter = _make_adapter(monkeypatch)
         assert adapter.typing_indicators is True
 
+    def test_send_read_receipts_parses_quoted_false(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, send_read_receipts="false")
+        assert adapter.send_read_receipts is False
+
     def test_auto_react_default_on_without_delayed_ack(self, monkeypatch):
         adapter = _make_adapter(monkeypatch)
         assert adapter.auto_react is True
@@ -834,7 +838,7 @@ class TestBlueBubblesWebhookHandling:
         assert handled == [("same text", "any;-;+155****4567")]
 
     @pytest.mark.asyncio
-    async def test_repeated_same_text_after_short_fallback_window_is_processed(self, monkeypatch):
+    async def test_rapid_same_text_messages_with_same_shape_are_both_processed(self, monkeypatch):
         adapter = _make_adapter(monkeypatch, webhook_events=["new-message"], send_read_receipts=False)
         handled = []
         current_time = 100.0
@@ -868,7 +872,6 @@ class TestBlueBubblesWebhookHandling:
         }
 
         await adapter._handle_webhook(_FakeBlueBubblesRequest(first_payload))
-        current_time += 4.0
         await adapter._handle_webhook(_FakeBlueBubblesRequest(second_payload))
         await asyncio.sleep(0)
 
