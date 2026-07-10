@@ -135,6 +135,7 @@ def _check_local_runtime() -> tuple[bool, str | None]:
     try:
         importlib.import_module("hindsight")
         importlib.import_module("hindsight_embed.daemon_embed_manager")
+        importlib.import_module("hindsight_embed")
         return True, None
     except Exception as exc:
         return False, str(exc)
@@ -1026,21 +1027,32 @@ class HindsightMemoryProvider(MemoryProvider):
                     pass
                 except Exception as _e:
                     raise ImportError(str(_e))
-                from hindsight import HindsightEmbedded
-                HindsightEmbedded.__del__ = lambda self: None
+                # Use the new DaemonEmbedManager API (hindsight-embed >= 0.6.0)
+                from hindsight_embed import get_embed_manager
+                profile = self._config.get("profile", "hermes")
+                
+                # Build config for the embedded daemon (mirrors _build_embedded_profile_env)
                 llm_provider = self._config.get("llm_provider", "")
                 if llm_provider in {"openai_compatible", "openrouter"}:
                     llm_provider = "openai"
-                logger.debug("Creating HindsightEmbedded client (profile=%s, provider=%s)",
-                             self._config.get("profile", "hermes"), llm_provider)
-                kwargs = dict(
-                    profile=self._config.get("profile", "hermes"),
-                    llm_provider=llm_provider,
-                    llm_api_key=self._config.get("llmApiKey") or self._config.get("llm_api_key") or os.environ.get("HINDSIGHT_LLM_API_KEY", ""),
-                    llm_model=self._config.get("llm_model", ""),
+                current_key = (
+                    self._config.get("llmApiKey")
+                    or self._config.get("llm_api_key")
+                    or os.environ.get("HINDSIGHT_LLM_API_KEY", "")
                 )
-                if self._llm_base_url:
-                    kwargs["llm_base_url"] = self._llm_base_url
+                current_model = self._config.get("llm_model", "")
+                current_base_url = self._config.get("llm_base_url") or os.environ.get("HINDSIGHT_API_LLM_BASE_URL", "")
+                
+                daemon_provider = "openai" if llm_provider in {"openai_compatible", "openrouter"} else llm_provider
+                
+                daemon_config = {
+                    "llm_provider": daemon_provider,
+                    "llm_api_key": current_key,
+                    "llm_model": current_model,
+                }
+                if current_base_url:
+                    daemon_config["llm_base_url"] = current_base_url
+                
                 idle_timeout = _parse_int_setting(
                     self._config.get("idle_timeout")
                     if self._config.get("idle_timeout") is not None
@@ -1048,8 +1060,29 @@ class HindsightMemoryProvider(MemoryProvider):
                     _DEFAULT_IDLE_TIMEOUT,
                 )
                 self._idle_timeout = idle_timeout
-                kwargs["idle_timeout"] = idle_timeout
-                self._client = HindsightEmbedded(**kwargs)
+                if idle_timeout:
+                    daemon_config["idle_timeout"] = idle_timeout
+                
+                logger.debug("Starting Hindsight embedded daemon (profile=%s, provider=%s)", profile, daemon_provider)
+                
+                embed_manager = get_embed_manager()
+                if not embed_manager.ensure_running(daemon_config, profile):
+                    raise RuntimeError(f"Failed to start Hindsight embedded daemon for profile '{profile}'")
+                
+                # Get the local daemon URL and create a cloud client pointing to it
+                local_url = embed_manager.get_url(profile)
+                logger.debug("Hindsight embedded daemon running at %s", local_url)
+                
+                timeout = self._timeout or _DEFAULT_TIMEOUT
+                kwargs = {"base_url": local_url, "timeout": float(timeout)}
+                # Local daemon doesn't require an API key
+                _ensure_cloud_client_dependency()
+                from hindsight_client import Hindsight
+                self._client = Hindsight(**kwargs)
+                
+                # Store embed_manager reference for daemon lifecycle management
+                self._client._embed_manager = embed_manager
+                self._client._embed_profile = profile
             else:
                 _ensure_cloud_client_dependency()
                 from hindsight_client import Hindsight
@@ -1412,6 +1445,7 @@ class HindsightMemoryProvider(MemoryProvider):
                     from rich.console import Console
                     dem.console = Console(file=open(log_path, "a", encoding="utf-8"), force_terminal=False)
 
+                    # Client is already created by _get_client() which starts the daemon
                     client = self._get_client()
                     profile = self._config.get("profile", "hermes")
 
@@ -1425,12 +1459,13 @@ class HindsightMemoryProvider(MemoryProvider):
 
                     if config_changed:
                         profile_env = _materialize_embedded_profile_env(self._config)
-                        if client._manager.is_running(profile):
-                            with open(log_path, "a", encoding="utf-8") as f:
-                                f.write("\n=== Config changed, restarting daemon ===\n")
-                            client._manager.stop(profile)
+                        # Check if daemon is running and restart if needed
+                        if hasattr(client, '_embed_manager') and client._embed_manager is not None:
+                            if client._embed_manager.is_running(profile):
+                                with open(log_path, "a", encoding="utf-8") as f:
+                                    f.write("\n=== Config changed, restarting daemon ===\n")
+                                client._embed_manager.stop(profile)
 
-                    client._ensure_started()
                     with open(log_path, "a", encoding="utf-8") as f:
                         f.write("\n=== Daemon started successfully ===\n")
                 except Exception as e:

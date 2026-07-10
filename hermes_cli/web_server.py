@@ -14160,6 +14160,805 @@ async def get_models_analytics(days: int = 30, profile: Optional[str] = None):
 
 
 # ---------------------------------------------------------------------------
+# Reflection endpoints — Retrospective index + dashboard
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass, field
+from functools import lru_cache
+import re
+
+# Project registry cache (TTL: 5 minutes)
+_PROJECT_REGISTRY_CACHE: Optional[Tuple[float, List[Dict[str, Any]]]] = None
+_PROJECT_REGISTRY_TTL = 300  # seconds
+
+# Session-project association cache
+_SESSION_PROJECT_CACHE: Optional[Tuple[float, Dict[str, List[str]]]] = None
+_SESSION_PROJECT_TTL = 300  # seconds
+
+
+def _normalize_name(name: str) -> str:
+    """Normalize project/session names for matching: lowercase, remove punctuation, split camelCase."""
+    # Split camelCase and PascalCase
+    name = re.sub(r'([a-z])([A-Z])', r'\1 \2', name)
+    # Remove punctuation, keep alphanumeric and spaces
+    name = re.sub(r'[^a-zA-Z0-9\s]', ' ', name)
+    # Lowercase and collapse whitespace
+    return ' '.join(name.lower().split())
+
+
+def _build_project_registry() -> List[Dict[str, Any]]:
+    """Scan projects/, research/, kanban/boards/ to build a unified project registry."""
+    projects = []
+    hermes_home = Path.home() / ".hermes"
+    
+    # 1. Projects directory
+    projects_dir = hermes_home / "projects"
+    if projects_dir.exists():
+        for item in projects_dir.iterdir():
+            if item.is_dir() and not item.name.startswith('.'):
+                normalized = _normalize_name(item.name)
+                projects.append({
+                    "id": f"project:{item.name}",
+                    "name": item.name,
+                    "normalized_name": normalized,
+                    "type": "project",
+                    "path": str(item),
+                    "aliases": [normalized, item.name.lower()],
+                    "session_count": 0,
+                    "last_activity": None,
+                    "task_counts": {"total": 0, "done": 0, "in_progress": 0, "blocked": 0},
+                })
+    
+    # 2. Research directory
+    research_dir = hermes_home / "research"
+    if research_dir.exists():
+        for item in research_dir.iterdir():
+            if item.is_dir() and not item.name.startswith('.'):
+                normalized = _normalize_name(item.name)
+                projects.append({
+                    "id": f"research:{item.name}",
+                    "name": item.name,
+                    "normalized_name": normalized,
+                    "type": "research",
+                    "path": str(item),
+                    "aliases": [normalized, item.name.lower()],
+                    "session_count": 0,
+                    "last_activity": None,
+                    "task_counts": {"total": 0, "done": 0, "in_progress": 0, "blocked": 0},
+                })
+    
+    # 3. Kanban boards
+    kanban_dir = hermes_home / "kanban" / "boards"
+    if kanban_dir.exists():
+        for item in kanban_dir.iterdir():
+            if item.is_dir() and not item.name.startswith('.') and item.name != "_archived":
+                normalized = _normalize_name(item.name)
+                # Get task counts from board's kanban.db
+                task_counts = {"total": 0, "done": 0, "in_progress": 0, "blocked": 0}
+                board_db_path = item / "kanban.db"
+                if board_db_path.exists():
+                    try:
+                        import sqlite3
+                        conn = sqlite3.connect(str(board_db_path))
+                        conn.row_factory = sqlite3.Row
+                        cur = conn.execute("SELECT status FROM tasks")
+                        for row in cur.fetchall():
+                            status = (row["status"] or "").lower()
+                            task_counts["total"] += 1
+                            if status == "done":
+                                task_counts["done"] += 1
+                            elif status in ("running", "ready", "todo", "scheduled"):
+                                task_counts["in_progress"] += 1
+                            elif status == "blocked":
+                                task_counts["blocked"] += 1
+                        conn.close()
+                    except Exception:
+                        pass
+                
+                projects.append({
+                    "id": f"board:{item.name}",
+                    "name": item.name,
+                    "normalized_name": normalized,
+                    "type": "kanban",
+                    "path": str(item),
+                    "aliases": [normalized, item.name.lower()],
+                    "session_count": 0,
+                    "last_activity": None,
+                    "task_counts": task_counts,
+                })
+    
+    return projects
+
+
+def get_project_registry(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Get the project registry with caching."""
+    global _PROJECT_REGISTRY_CACHE
+    now = time.time()
+    
+    if not force_refresh and _PROJECT_REGISTRY_CACHE:
+        cached_time, cached_data = _PROJECT_REGISTRY_CACHE
+        if now - cached_time < _PROJECT_REGISTRY_TTL:
+            return cached_data
+    
+    projects = _build_project_registry()
+    _PROJECT_REGISTRY_CACHE = (now, projects)
+    return projects
+
+
+def _classify_task_type(title: str, content: str = "") -> str:
+    """Classify a session into task type based on title/content keywords."""
+    text = (title + " " + content[:500]).lower()
+    
+    # Coding keywords
+    if any(kw in text for kw in ["code", "implement", "fix", "bug", "build", "compile", "debug", "refactor", "api", "endpoint", "function", "class", "module", "library", "package", "deploy", "docker", "gradle", "cargo", "npm", "build", "test", "pytest"]):
+        return "coding"
+    
+    # Research keywords
+    if any(kw in text for kw in ["research", "investigate", "analyze", "study", "paper", "literature", "mechanism", "pathway", "clinical", "pubmed", "arxiv", "biorxiv", "search", "find", "evidence", "citation", "doi", "pmid"]):
+        return "research"
+    
+    # Writing keywords
+    if any(kw in text for kw in ["write", "draft", "article", "blog", "post", "document", "readme", "markdown", "copy", "edit", "rewrite", "polish", "substack", "newsletter"]):
+        return "writing"
+    
+    # Planning keywords
+    if any(kw in text for kw in ["plan", "design", "architect", "spec", "requirement", "roadmap", "strategy", "decision", "choose", "compare", "evaluate", "prioritize", "schedule"]):
+        return "planning"
+    
+    # Default: conversation
+    return "conversation"
+
+
+def _match_sessions_to_projects(months: int = 3, force_refresh: bool = False) -> Dict[str, List[str]]:
+    """Match sessions to projects based on title matching against project registry."""
+    global _SESSION_PROJECT_CACHE
+    now = time.time()
+    
+    # Check cache
+    if not force_refresh and _SESSION_PROJECT_CACHE:
+        cached_time, cached_data = _SESSION_PROJECT_CACHE
+        if now - cached_time < _SESSION_PROJECT_TTL:
+            return cached_data
+    
+    # We need to pass force_refresh as a parameter, but for now we'll just compute
+    cutoff = now - (months * 86400 * 30)
+    
+    # Get project registry
+    registry = get_project_registry()
+    
+    # Build normalized name -> project_id mapping
+    name_to_project = {}
+    for proj in registry:
+        for alias in proj["aliases"]:
+            name_to_project[alias] = proj["id"]
+        # Also add normalized name tokens
+        for token in proj["normalized_name"].split():
+            if len(token) > 2:  # Skip very short tokens
+                name_to_project[token] = proj["id"]
+    
+    # Open session DB and match
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        # Query sessions in time window
+        cur = db._conn.execute("""
+            SELECT id, title, started_at
+            FROM sessions 
+            WHERE started_at > ?
+            ORDER BY started_at DESC
+        """, (cutoff,))
+        
+        session_projects = {}
+        for row in cur.fetchall():
+            session_id = row["id"]
+            title = row["title"] or ""
+            matched_projects = set()
+            
+            # Match against project registry
+            title_normalized = _normalize_name(title)
+            for token in title_normalized.split():
+                if token in name_to_project:
+                    matched_projects.add(name_to_project[token])
+            
+            # Also check for exact substring matches on original names
+            title_lower = title.lower()
+            for proj in registry:
+                for alias in proj["aliases"]:
+                    if alias and alias in title_lower:
+                        matched_projects.add(proj["id"])
+            
+            session_projects[session_id] = list(matched_projects)
+        
+        _SESSION_PROJECT_CACHE = (now, session_projects)
+        return session_projects
+    finally:
+        db.close()
+
+
+@dataclass
+class SessionWithProjects:
+    id: str
+    title: str
+    started_at: float
+    ended_at: Optional[float]
+    message_count: int
+    project_ids: List[str]
+    task_type: str
+
+
+def _get_sessions_with_projects(months: int = 3, limit: int = 50, offset: int = 0) -> Tuple[List[SessionWithProjects], int]:
+    """Get sessions with project associations and task type classification."""
+    cutoff = time.time() - (months * 86400 * 30)
+    session_projects = _match_sessions_to_projects(months, force_refresh=False)
+    
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        # Count total
+        cur = db._conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE started_at > ?", (cutoff,)
+        )
+        total = cur.fetchone()[0]
+        
+        # Get paginated sessions
+        cur = db._conn.execute("""
+            SELECT id, title, started_at, ended_at, message_count
+            FROM sessions 
+            WHERE started_at > ?
+            ORDER BY started_at DESC
+            LIMIT ? OFFSET ?
+        """, (cutoff, limit, offset))
+        
+        sessions = []
+        for row in cur.fetchall():
+            sid = row["id"]
+            project_ids = session_projects.get(sid, [])
+            title = row["title"] or ""
+            
+            # Classify task type from title (could enhance with content later)
+            task_type = _classify_task_type(title)
+            
+            sessions.append(SessionWithProjects(
+                id=sid,
+                title=title,
+                started_at=row["started_at"],
+                ended_at=row["ended_at"],
+                message_count=row["message_count"] or 0,
+                project_ids=project_ids,
+                task_type=task_type
+            ))
+        
+        return sessions, total
+    finally:
+        db.close()
+
+
+@dataclass
+class ProjectWithStats:
+    id: str
+    name: str
+    type: str
+    path: str
+    session_count: int
+    last_activity: Optional[float]
+    task_counts: Dict[str, int]
+    estimated_time_score: int  # proxy: sum of message counts
+
+
+@app.get("/api/reflection/projects")
+async def get_reflection_projects(months: int = 3, profile: Optional[str] = None):
+    """Get all projects with session counts and activity stats for the reflection dashboard."""
+    cutoff = time.time() - (months * 86400 * 30)
+    
+    # Get project registry
+    registry = get_project_registry()
+    
+    # Get session-project associations
+    session_projects = _match_sessions_to_projects(months, force_refresh=False)
+    
+    # Count sessions per project and get last activity
+    project_sessions = {}
+    for session_id, project_ids in session_projects.items():
+        for pid in project_ids:
+            if pid not in project_sessions:
+                project_sessions[pid] = {"count": 0, "last_activity": 0, "total_messages": 0}
+            project_sessions[pid]["count"] += 1
+    
+    # Get last activity timestamps from session DB
+    from hermes_state import SessionDB
+    db = _open_session_db_for_profile(profile)
+    try:
+        # Get sessions with their project associations for last_activity
+        cur = db._conn.execute("""
+            SELECT id, started_at, message_count
+            FROM sessions 
+            WHERE started_at > ?
+            ORDER BY started_at DESC
+        """, (cutoff,))
+        
+        for row in cur.fetchall():
+            sid = row["id"]
+            project_ids = session_projects.get(sid, [])
+            for pid in project_ids:
+                if pid in project_sessions:
+                    if row["started_at"] > project_sessions[pid]["last_activity"]:
+                        project_sessions[pid]["last_activity"] = row["started_at"]
+                    project_sessions[pid]["total_messages"] = project_sessions[pid].get("total_messages", 0) + (row["message_count"] or 0)
+    finally:
+        db.close()
+    
+    # Build response
+    result = []
+    for proj in registry:
+        stats = project_sessions.get(proj["id"], {"count": 0, "last_activity": None, "total_messages": 0})
+        result.append({
+            "id": proj["id"],
+            "name": proj["name"],
+            "type": proj["type"],
+            "path": proj["path"],
+            "session_count": stats["count"],
+            "last_activity": stats["last_activity"],
+            "task_counts": proj["task_counts"],
+            "estimated_time_score": stats.get("total_messages", 0),  # proxy for time
+        })
+    
+    # Sort by session count descending, then last activity
+    result.sort(key=lambda x: (x["session_count"], x["last_activity"] or 0), reverse=True)
+    
+    return {"projects": result, "period_months": months}
+
+
+@app.get("/api/reflection/timeline")
+async def get_reflection_timeline(
+    months: int = 3,
+    limit: int = 50,
+    offset: int = 0,
+    profile: Optional[str] = None,
+):
+    """Get paginated session timeline with project associations and task type classification."""
+    sessions, total = _get_sessions_with_projects(months, limit, offset)
+    
+    return {
+        "sessions": [
+            {
+                "id": s.id,
+                "title": s.title,
+                "started_at": s.started_at,
+                "ended_at": s.ended_at,
+                "message_count": s.message_count,
+                "project_ids": s.project_ids,
+                "task_type": s.task_type,
+            }
+            for s in sessions
+        ],
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "total": total,
+            "returned": len(sessions),
+        },
+        "period_months": months,
+    }
+
+
+@app.get("/api/reflection/heatmap")
+async def get_reflection_heatmap(months: int = 3, profile: Optional[str] = None):
+    """Get usage heatmap: hour of day × day of week grid."""
+    cutoff = time.time() - (months * 86400 * 30)
+    
+    from hermes_state import SessionDB
+    db = _open_session_db_for_profile(profile)
+    try:
+        cur = db._conn.execute("""
+            SELECT started_at
+            FROM sessions
+            WHERE started_at > ?
+        """, (cutoff,))
+        
+        # Initialize 7x24 grid (day of week × hour of day)
+        heatmap = [[0 for _ in range(24)] for _ in range(7)]
+        
+        for row in cur.fetchall():
+            ts = row["started_at"]
+            dt = datetime.fromtimestamp(ts)
+            dow = dt.weekday()  # 0=Monday
+            hour = dt.hour
+            heatmap[dow][hour] += 1
+        
+        return {
+            "heatmap": heatmap,
+            "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            "hours": list(range(24)),
+            "period_months": months,
+        }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Topic Map (Phase 2)
+# ---------------------------------------------------------------------------
+
+import math
+from collections import Counter
+
+# Stop words for topic extraction
+_STOP_WORDS = {
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "from", "as", "is", "was", "are", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "will", "would", "could", "should", "may", "might", "must", "can", "this", "that", "these", "those", "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his", "its", "our", "their", "mine", "yours", "hers", "ours", "theirs", "what", "which", "who", "whom", "whose", "where", "when", "why", "how", "all", "each", "every", "both", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "just", "now", "then", "here", "there", "when", "where", "why", "how", "if", "else", "while", "after", "before", "since", "until", "because", "although", "though", "even", "whether", "unless", "until", "while", "once", "twice", "times", "about", "above", "below", "between", "into", "through", "during", "before", "after", "above", "below", "up", "down", "out", "off", "over", "under", "again", "further", "then", "once", "here", "there", "when", "where", "why", "how", "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can", "will", "just", "don", "should", "now", "d", "ll", "m", "o", "re", "ve", "y", "ain", "aren", "couldn", "didn", "doesn", "hadn", "hasn", "haven", "isn", "ma", "mightn", "mustn", "needn", "shan", "shouldn", "wasn", "weren", "won", "wouldn",
+}
+
+def _extract_topics_from_text(text: str, max_terms: int = 50) -> list[tuple[str, int]]:
+    """Extract significant terms from text using simple frequency analysis."""
+    import re
+    # Simple tokenization
+    words = re.findall(r'\b[a-zA-Z]{3,}\b', text.lower())
+    # Filter stop words and short words
+    filtered = [w for w in words if w not in _STOP_WORDS and len(w) >= 3]
+    # Count frequencies
+    counter = Counter(filtered)
+    return counter.most_common(max_terms)
+
+
+def _get_session_messages_for_topic(months: int = 3, limit_sessions: int = 200) -> list[dict]:
+    """Get sessions with their messages for topic analysis."""
+    cutoff = time.time() - (months * 86400 * 30)
+    
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        # Get recent sessions
+        cur = db._conn.execute("""
+            SELECT id, title, started_at, message_count
+            FROM sessions
+            WHERE started_at > ? AND message_count > 0
+            ORDER BY started_at DESC
+            LIMIT ?
+        """, (cutoff, limit_sessions))
+        
+        sessions = []
+        for row in cur.fetchall():
+            # Get messages for this session
+            msg_cur = db._conn.execute("""
+                SELECT content FROM messages 
+                WHERE session_id = ? AND role = 'user' AND content IS NOT NULL AND content != ''
+                ORDER BY timestamp ASC
+            """, (row["id"],))
+            
+            user_content = " ".join([r["content"] for r in msg_cur.fetchall() if r["content"]])
+            if user_content:
+                sessions.append({
+                    "id": row["id"],
+                    "title": row["title"],
+                    "started_at": row["started_at"],
+                    "message_count": row["message_count"],
+                    "user_content": user_content[:10000],  # Limit per session
+                })
+        return sessions
+    finally:
+        db.close()
+
+
+@app.get("/api/reflection/topics")
+async def get_reflection_topics(months: int = 3, profile: Optional[str] = None):
+    """Get topic map: clustered keywords from session content over time."""
+    sessions = _get_session_messages_for_topic(months)
+    
+    if not sessions:
+        return {"clusters": [], "period_months": months, "total_sessions": 0}
+    
+    # Extract terms from each session
+    session_terms = []
+    all_terms = Counter()
+    
+    for session in sessions:
+        terms = _extract_topics_from_text(session["user_content"], max_terms=30)
+        session_terms.append({
+            "session_id": session["id"],
+            "title": session["title"],
+            "started_at": session["started_at"],
+            "terms": terms,
+        })
+        for term, count in terms:
+            all_terms[term] += count
+    
+    # Get top terms globally
+    top_terms = all_terms.most_common(50)
+    
+    # Simple clustering: group terms that co-occur in sessions
+    # Build co-occurrence matrix for top 20 terms
+    top_term_names = [t[0] for t in top_terms[:20]]
+    term_to_sessions = {term: set() for term in top_term_names}
+    
+    for st in session_terms:
+        session_id = st["session_id"]
+        session_terms_set = {t[0] for t in st["terms"]}
+        for term in top_term_names:
+            if term in session_terms_set:
+                term_to_sessions[term].add(session_id)
+    
+    # Cluster by Jaccard similarity
+    clusters = []
+    used = set()
+    
+    for term in top_term_names:
+        if term in used:
+            continue
+        sessions_with_term = term_to_sessions[term]
+        if not sessions_with_term:
+            continue
+            
+        # Find related terms
+        cluster = [term]
+        used.add(term)
+        
+        for other_term in top_term_names:
+            if other_term in used or other_term == term:
+                continue
+            other_sessions = term_to_sessions[other_term]
+            if not other_sessions:
+                continue
+            # Jaccard similarity
+            intersection = len(sessions_with_term & other_sessions)
+            union = len(sessions_with_term | other_sessions)
+            if union > 0 and intersection / union > 0.3:  # 30% overlap threshold
+                cluster.append(other_term)
+                used.add(other_term)
+        
+        if cluster:
+            # Calculate cluster weight
+            weight = sum(len(term_to_sessions[t]) for t in cluster)
+            clusters.append({
+                "label": cluster[0],
+                "terms": cluster,
+                "weight": weight,
+                "session_count": len(set().union(*[term_to_sessions[t] for t in cluster])),
+            })
+    
+    # Sort clusters by weight
+    clusters.sort(key=lambda c: c["weight"], reverse=True)
+    
+    # Also include time-series data: top terms per month
+    from collections import defaultdict
+    monthly_terms = defaultdict(Counter)
+    
+    for session in sessions:
+        month_key = datetime.fromtimestamp(session["started_at"]).strftime("%Y-%m")
+        terms = _extract_topics_from_text(session["user_content"], max_terms=20)
+        for term, count in terms:
+            monthly_terms[month_key][term] += count
+    
+    timeline = []
+    for month in sorted(monthly_terms.keys()):
+        timeline.append({
+            "month": month,
+            "top_terms": monthly_terms[month].most_common(10),
+        })
+    
+    return {
+        "clusters": clusters[:10],  # Top 10 clusters
+        "top_terms": top_terms[:30],
+        "timeline": timeline,
+        "period_months": months,
+        "total_sessions": len(sessions),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Kanban Board Index (Phase 2)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/reflection/kanban")
+async def get_reflection_kanban(profile: Optional[str] = None):
+    """Get all kanban boards with stats for the reflection dashboard."""
+    hermes_home = Path.home() / ".hermes"
+    kanban_dir = hermes_home / "kanban" / "boards"
+    
+    if not kanban_dir.exists():
+        return {"boards": [], "total": 0}
+    
+    boards = []
+    
+    for item in kanban_dir.iterdir():
+        if not item.is_dir() or item.name.startswith('.'):
+            continue
+        
+        board_db_path = item / "kanban.db"
+        if not board_db_path.exists():
+            continue
+        
+        try:
+            import sqlite3
+            conn = sqlite3.connect(str(board_db_path))
+            conn.row_factory = sqlite3.Row
+            
+            # Get board metadata
+            board_meta = {}
+            try:
+                meta_file = item / "board.json"
+                if meta_file.exists():
+                    import json
+                    board_meta = json.loads(meta_file.read_text())
+            except Exception:
+                pass
+            
+            # Get task counts by status
+            cur = conn.execute("SELECT status, COUNT(*) as count FROM tasks GROUP BY status")
+            task_counts = {"total": 0, "done": 0, "in_progress": 0, "blocked": 0, "backlog": 0}
+            for row in cur.fetchall():
+                status = (row["status"] or "").lower()
+                count = row["count"]
+                task_counts["total"] += count
+                if status == "done":
+                    task_counts["done"] = count
+                elif status in ("running", "ready", "todo", "scheduled", "in progress"):
+                    task_counts["in_progress"] += count
+                elif status == "blocked":
+                    task_counts["blocked"] = count
+                elif status == "backlog":
+                    task_counts["backlog"] = count
+            
+            # Get last activity
+            cur = conn.execute("SELECT MAX(last_heartbeat_at) as last_updated FROM tasks WHERE last_heartbeat_at IS NOT NULL")
+            row = cur.fetchone()
+            last_activity = row["last_updated"] if row and row["last_updated"] else None
+            
+            # Fallback to completed_at if no heartbeat
+            if not last_activity:
+                cur = conn.execute("SELECT MAX(completed_at) as last_updated FROM tasks WHERE completed_at IS NOT NULL")
+                row = cur.fetchone()
+                last_activity = row["last_updated"] if row and row["last_updated"] else None
+            
+            # Fallback to started_at
+            if not last_activity:
+                cur = conn.execute("SELECT MAX(started_at) as last_updated FROM tasks WHERE started_at IS NOT NULL")
+                row = cur.fetchone()
+                last_activity = row["last_updated"] if row and row["last_updated"] else None
+            
+            conn.close()
+            
+            boards.append({
+                "id": item.name,
+                "name": board_meta.get("name", item.name),
+                "description": board_meta.get("description", ""),
+                "path": str(item),
+                "task_counts": task_counts,
+                "last_activity": last_activity,
+                "archived": item.name.startswith("_archived") or "_archived" in item.name,
+            })
+        except Exception as e:
+            continue
+    
+    # Sort by last activity descending
+    boards.sort(key=lambda b: b["last_activity"] or 0, reverse=True)
+    
+    return {"boards": boards, "total": len(boards)}
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Research Index (Phase 2)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/reflection/research")
+async def get_reflection_research(profile: Optional[str] = None):
+    """Get research index: scanned research directories with papers and findings."""
+    hermes_home = Path.home() / ".hermes"
+    research_dir = hermes_home / "research"
+    
+    if not research_dir.exists():
+        return {"projects": [], "total": 0}
+    
+    projects = []
+    
+    for item in research_dir.iterdir():
+        if not item.is_dir() or item.name.startswith('.'):
+            continue
+        
+        try:
+            # Scan for markdown files (research papers, findings, formulations)
+            md_files = list(item.glob("*.md")) + list(item.glob("**/*.md"))
+            pdf_files = list(item.glob("*.pdf")) + list(item.glob("**/*.pdf"))
+            json_files = list(item.glob("*.json")) + list(item.glob("**/*.json"))
+            
+            # Get total size
+            total_size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+            
+            # Extract key info from markdown files
+            papers = []
+            findings = []
+            formulations = []
+            
+            for md_file in md_files:
+                try:
+                    content = md_file.read_text(encoding='utf-8', errors='ignore')
+                    # Extract first heading as title
+                    title = md_file.stem
+                    for line in content.split('\n')[:10]:
+                        if line.startswith('# '):
+                            title = line[2:].strip()
+                            break
+                    
+                    # Categorize by keywords
+                    content_lower = content.lower()
+                    if any(kw in content_lower for kw in ['formulation', 'recipe', 'lotion', 'cream', 'shampoo', 'concentration', '%', 'mg/ml', 'cutsheet']):
+                        formulations.append({
+                            "file": md_file.name,
+                            "title": title,
+                            "path": str(md_file.relative_to(hermes_home)),
+                        })
+                    elif any(kw in content_lower for kw in ['research', 'study', 'paper', 'pubmed', 'pmid', 'doi', 'clinical', 'trial', 'mechanism', 'pathway']):
+                        papers.append({
+                            "file": md_file.name,
+                            "title": title,
+                            "path": str(md_file.relative_to(hermes_home)),
+                        })
+                    else:
+                        findings.append({
+                            "file": md_file.name,
+                            "title": title,
+                            "path": str(md_file.relative_to(hermes_home)),
+                        })
+                except Exception:
+                    pass
+            
+            # Get last modified
+            last_modified = max(
+                (f.stat().st_mtime for f in item.rglob("*") if f.is_file()),
+                default=None
+            )
+            
+            projects.append({
+                "id": item.name,
+                "name": item.name,
+                "path": str(item),
+                "papers": papers,
+                "findings": findings,
+                "formulations": formulations,
+                "file_counts": {
+                    "markdown": len(md_files),
+                    "pdf": len(pdf_files),
+                    "json": len(json_files),
+                },
+                "total_size_bytes": total_size,
+                "last_modified": last_modified,
+            })
+        except Exception:
+            continue
+    
+    # Sort by last modified descending
+    projects.sort(key=lambda p: p["last_modified"] or 0, reverse=True)
+    
+    return {"projects": projects, "total": len(projects)}
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Task Type Classification (Phase 2d)
+# ---------------------------------------------------------------------------
+
+def _classify_task_type(title: str, content: str = "") -> str:
+    """Classify a session into task type based on title/content keywords."""
+    text = (title + " " + content[:500]).lower()
+    
+    # Coding keywords
+    if any(kw in text for kw in ["code", "implement", "fix", "bug", "build", "compile", "debug", "refactor", "api", "endpoint", "function", "class", "module", "library", "package", "deploy", "docker", "gradle", "cargo", "npm", "test", "pytest"]):
+        return "coding"
+    
+    # Research keywords
+    if any(kw in text for kw in ["research", "investigate", "analyze", "study", "paper", "literature", "mechanism", "pathway", "clinical", "pubmed", "arxiv", "biorxiv", "search", "find", "evidence", "citation", "doi", "pmid"]):
+        return "research"
+    
+    # Writing keywords
+    if any(kw in text for kw in ["write", "draft", "article", "blog", "post", "document", "readme", "markdown", "copy", "edit", "rewrite", "polish", "substack", "newsletter"]):
+        return "writing"
+    
+    # Planning keywords
+    if any(kw in text for kw in ["plan", "design", "architect", "spec", "requirement", "roadmap", "strategy", "decision", "choose", "compare", "evaluate", "prioritize", "schedule"]):
+        return "planning"
+    
+    # Default: conversation
+    return "conversation"
+
+
+# ---------------------------------------------------------------------------
 # /api/pty — PTY-over-WebSocket bridge for the dashboard "Chat" tab.
 #
 # The endpoint spawns the same ``hermes --tui`` binary the CLI uses, behind
