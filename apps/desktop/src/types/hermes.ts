@@ -381,10 +381,16 @@ export interface SessionMessage {
 
 export interface SessionMessagesResponse {
   messages: SessionMessage[]
+  pagination?: {
+    limit: null | number
+    offset: number
+    returned: number
+  }
   session_id: string
 }
 
 export interface SessionResumeResponse {
+  hydrating?: boolean
   info?: SessionRuntimeInfo
   message_count: number
   messages: SessionMessage[]
