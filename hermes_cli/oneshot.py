@@ -49,6 +49,64 @@ def _normalize_toolsets(toolsets: object = None) -> list[str] | None:
     return [item for item in normalized if item] or None
 
 
+def _read_mcp_server_names() -> tuple[set[str], set[str]]:
+    """Return (enabled, disabled) MCP server names from config.yaml.
+
+    Shared by the ``--toolsets`` resolver and the one-shot MCP discovery wait so
+    both classify configured servers identically. Fail-safe: any config error
+    yields empty sets rather than raising.
+    """
+    enabled: set[str] = set()
+    disabled: set[str] = set()
+    try:
+        from hermes_cli.config import read_raw_config
+        from hermes_cli.tools_config import _parse_enabled_flag
+
+        cfg = read_raw_config()
+        mcp_servers = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
+        for name, server_cfg in mcp_servers.items():
+            if not isinstance(server_cfg, dict):
+                continue
+            if _parse_enabled_flag(server_cfg.get("enabled", True), default=True):
+                enabled.add(str(name))
+            else:
+                disabled.add(str(name))
+    except Exception:
+        return set(), set()
+    return enabled, disabled
+
+
+def _wait_for_mcp_discovery_before_snapshot() -> None:
+    """Join background MCP discovery before the one-shot tool snapshot is built.
+
+    ``hermes -z`` starts MCP discovery on a background thread (via
+    ``_prepare_agent_startup``) but, unlike the interactive CLI/TUI, never joined
+    it — so a configured server that had not finished connecting was silently
+    absent from the turn's tools. Wait here, bounded like the TUI's late-refresh
+    join (30s), whenever any enabled MCP server is configured. Zero cost for the
+    common no-MCP path, and ~0s when discovery already finished (``join`` returns
+    the instant the thread is done). Servers still pending after the bound are
+    named on stderr and left to the automatic late-binding refresh.
+
+    Must run BEFORE ``run_oneshot`` redirects stderr, so the warning reaches the
+    terminal (mirrors the ``--toolsets`` warnings above).
+    """
+    enabled, _disabled = _read_mcp_server_names()
+    if not enabled:
+        return
+    try:
+        from hermes_cli.mcp_startup import mcp_discovery_in_flight, wait_for_mcp_discovery
+    except Exception:
+        return
+
+    wait_for_mcp_discovery(timeout=30.0)
+    if mcp_discovery_in_flight():
+        sys.stderr.write(
+            "hermes -z: MCP discovery still pending after 30s; tools from these "
+            f"servers may be missing this turn: {', '.join(sorted(enabled))}\n"
+        )
+
+
 def _validate_explicit_toolsets(toolsets: object = None) -> tuple[list[str] | None, str | None]:
     normalized = _normalize_toolsets(toolsets)
     if normalized is None:
@@ -87,22 +145,7 @@ def _validate_explicit_toolsets(toolsets: object = None) -> tuple[list[str] | No
     mcp_names: set[str] = set()
     mcp_disabled: set[str] = set()
     if unresolved:
-        try:
-            from hermes_cli.config import read_raw_config
-            from hermes_cli.tools_config import _parse_enabled_flag
-
-            cfg = read_raw_config()
-            mcp_servers = cfg.get("mcp_servers") if isinstance(cfg.get("mcp_servers"), dict) else {}
-            for name, server_cfg in mcp_servers.items():
-                if not isinstance(server_cfg, dict):
-                    continue
-                if _parse_enabled_flag(server_cfg.get("enabled", True), default=True):
-                    mcp_names.add(str(name))
-                else:
-                    mcp_disabled.add(str(name))
-        except Exception:
-            mcp_names = set()
-            mcp_disabled = set()
+        mcp_names, mcp_disabled = _read_mcp_server_names()
 
     mcp_valid = [name for name in unresolved if name in mcp_names]
     disabled = [name for name in unresolved if name in mcp_disabled]
@@ -208,6 +251,12 @@ def run_oneshot(
         sys.stderr.write(toolsets_error)
         return 2
     use_config_toolsets = _normalize_toolsets(toolsets) is None
+
+    # Join background MCP discovery before the agent's tool snapshot is built.
+    # Done here (before the stderr redirect below) so any pending-server warning
+    # reaches the terminal, and so a slow MCP server's tools are actually present
+    # for this single turn — one-shot has no interactive late-binding refresh.
+    _wait_for_mcp_discovery_before_snapshot()
 
     # Auto-approve any shell / tool approvals.  Non-interactive by
     # definition — a prompt would hang forever.
