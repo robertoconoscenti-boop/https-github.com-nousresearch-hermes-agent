@@ -116,6 +116,7 @@ When pointing Hermes at a self-hosted Honcho server, `hermes honcho setup` (and 
 |-----|---------|-------------|
 | `contextTokens` | `null` (uncapped) | Token budget for auto-injected context per turn. Set to an integer (e.g. 1200) to cap. Truncates at word boundaries |
 | `contextCadence` | `1` | Minimum turns between `context()` API calls (base layer refresh) |
+| `inject` | `{}` (all layers on) | Per-layer auto-injection gates: `sessionSummary`, `userRepresentation`, `userCard`, `aiRepresentation`, `aiCard` — each `true` by default. Resolves by whole-object presence (host block wins over root); data stays available via tools/CLI when a layer is off |
 | `dialecticCadence` | `2` | Minimum turns between `peer.chat()` LLM calls (dialectic layer). Recommended 1–5. In `tools` mode, irrelevant — model calls explicitly |
 | `dialecticDepth` | `1` | Number of `.chat()` passes per dialectic invocation. Clamped to 1–3 |
 | `dialecticDepthLevels` | `null` | Optional array of reasoning levels per pass, e.g. `["minimal", "low", "medium"]`. Overrides proportional defaults |
