@@ -5377,6 +5377,7 @@ class AIAgent:
             "openai/",
             "x-ai/",
             "google/gemini-2",
+            "google/gemini-3",
             "google/gemma-4",
             "qwen/qwen3",
             "tencent/hy3",
