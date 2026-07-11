@@ -39,7 +39,7 @@ def test_verification_flags_registered_as_ephemeral(tmp_path, monkeypatch):
         {"role": "assistant", "content": "done", "_verification_stop_synthetic": True}
     )
     assert ra._is_ephemeral_scaffolding(
-        {"role": "user", "content": "[System: run tests]", "_pre_verify_synthetic": True}
+        {"role": "system", "content": "[System: run tests]", "_pre_verify_synthetic": True}
     )
     # Real messages are not scaffolding.
     assert not ra._is_ephemeral_scaffolding({"role": "user", "content": "hi"})
@@ -72,7 +72,7 @@ def test_db_flush_drops_verification_scaffolding(tmp_path, monkeypatch):
     messages = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "premature done", "_verification_stop_synthetic": True},
-        {"role": "user", "content": "[System: run tests]", "_verification_stop_synthetic": True},
+        {"role": "system", "content": "[System: run tests]", "_verification_stop_synthetic": True},
         {"role": "assistant", "content": "verified and clean"},
     ]
 
@@ -96,7 +96,7 @@ def test_json_log_drops_verification_scaffolding(tmp_path, monkeypatch):
     messages = [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "premature done", "_pre_verify_synthetic": True},
-        {"role": "user", "content": "[System: run tests]", "_pre_verify_synthetic": True},
+        {"role": "system", "content": "[System: run tests]", "_pre_verify_synthetic": True},
         {"role": "assistant", "content": "verified and clean"},
     ]
 

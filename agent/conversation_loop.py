@@ -1940,7 +1940,7 @@ def run_conversation(
                                     _is_partial_stream_stub, _dropped_tools
                                 )
                                 continue_msg = {
-                                    "role": "user",
+                                    "role": "system",
                                     "content": _continue_content,
                                 }
                                 messages.append(continue_msg)
@@ -5106,7 +5106,7 @@ def run_conversation(
                     agent._emit_interim_assistant_message(interim_msg)
 
                     continue_msg = {
-                        "role": "user",
+                        "role": "system",
                         "content": (
                             "[System: Continue now. Execute the required tool calls and only "
                             "send your final answer after completing the task.]"
@@ -5182,7 +5182,7 @@ def run_conversation(
                     # premature "done" with the nudge stripped, producing an
                     # assistant→assistant adjacency. (#55733)
                     messages.append({
-                        "role": "user",
+                        "role": "system",
                         "content": _verify_nudge,
                         "_verification_stop_synthetic": True,
                     })
@@ -5242,7 +5242,7 @@ def run_conversation(
                     # are flagged synthetic so neither persists. (#55733)
                     messages.append(final_msg)
                     messages.append({
-                        "role": "user",
+                        "role": "system",
                         "content": _verify_nudge2,
                         "_pre_verify_synthetic": True,
                     })
