@@ -1609,11 +1609,18 @@ def init_agent(
     topic_aware_enabled = is_truthy_value(
         _topic_aware_cfg.get("enabled"), default=False
     )
-    # Platform whitelist: when not globally enabled, optionally restrict
-    # to messaging platforms (Feishu, WeChat, Telegram, etc.) so desktop
-    # sessions are unaffected and prompt cache stays intact.
+    # Platform whitelist: when not globally enabled, only messaging
+    # platforms get topic-aware compaction.  Desktop/CLI/TUI are excluded
+    # for prompt-cache safety.  The default list mirrors the config schema;
+    # if a platform is missing from both, it won't be activated.
+    _MESSAGING_PLATFORMS = [
+        "dingtalk", "discord", "email", "feishu",
+        "google_chat", "irc", "line", "matrix",
+        "mattermost", "slack", "sms", "teams",
+        "telegram", "wecom", "whatsapp",
+    ]
     if not topic_aware_enabled:
-        _allowed = _topic_aware_cfg.get("platforms", [])
+        _allowed = _topic_aware_cfg.get("platforms", _MESSAGING_PLATFORMS)
         if isinstance(_allowed, list) and _allowed:
             _current_platform = (platform or "cli").lower()
             if _current_platform in [
