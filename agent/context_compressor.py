@@ -359,7 +359,7 @@ def _extract_entities(msg: Dict[str, Any]) -> Set[str]:
     """Extract file paths and URLs from a message."""
     content = _user_content(msg)
     entities: Set[str] = set()
-    entities.update(re.findall(r'(?:/~|/\w)[/\w.-]+\.\w+', content))
+    entities.update(re.findall(r'(?:/~|/[\w\u4e00-\u9fff])[/\w\u4e00-\u9fff.-]+\.\w+', content))
     entities.update(re.findall(r'https?://\S+', content))
     return entities
 
@@ -2009,7 +2009,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             if prev_entities and cur_entities:
                 overlap = len(prev_entities & cur_entities)
                 total = len(prev_entities | cur_entities)
-                if total >= 5 and overlap / total < 0.2:
+                if total >= 3 and overlap / total < 0.2:
                     boundaries.append(i)
                     prev_ts = ts
                     prev_entities = cur_entities
@@ -2037,6 +2037,52 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
             parts.append(f"\n=== TOPIC SEGMENT {len(boundaries)+1} ===\n")
             parts.append(self._serialize_for_summary(turns[start:]))
         return "".join(parts)
+
+    def _inject_missing_topics(
+        self,
+        summary: str,
+        turns_to_summarize: List[Dict[str, Any]],
+        boundaries: List[int],
+    ) -> str:
+        """Post-process: inject table rows for topics detected by boundaries
+        but missing from the summary.  Only covers topics from the *current*
+        batch of turns — historical topics are the summarizer's responsibility.
+
+        Appends or extends a ``## Topic Inventory`` markdown table so that
+        every detected topic has at least one row in the final summary.
+        """
+        if not boundaries:
+            return summary
+        n_topics = len(boundaries) + 1
+        missing: list[str] = []
+        for i in range(n_topics):
+            # Check whether topic row exists in the table (any format)
+            if f"| {i+1} |" in summary or f"Topic {i+1}" in summary:
+                continue
+            start = 0 if i == 0 else boundaries[i - 1]
+            end = boundaries[i] if i < len(boundaries) else len(turns_to_summarize)
+            segment = turns_to_summarize[start:end]
+            user_msgs = [t for t in segment if t.get("role") == "user"]
+            info = (
+                _user_content(user_msgs[0])[:100].replace("\n", " ").strip()
+                if user_msgs
+                else "(no user messages)"
+            )
+            missing.append(f"| {i+1} | stale | {info} |")
+        if not missing:
+            return summary
+        header = "| # | Status | Summary |\n|---|--------|--------|"
+        if "## Topic Inventory" in summary:
+            summary += "\n" + "\n".join(missing) + "\n"
+        else:
+            summary += (
+                "\n\n## Topic Inventory\n"
+                + header
+                + "\n"
+                + "\n".join(missing)
+                + "\n"
+            )
+        return summary
 
     def _generate_summary(
         self,
@@ -2074,6 +2120,7 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         # Topic-aware compaction: detect multi-topic conversations and segment
         # the serialized content so the summarizer sees each topic group.
         # Gated behind config flag — default off for prompt-cache safety.
+        boundaries: List[int] = []
         if self._topic_aware_enabled:
             boundaries = self._detect_topic_boundaries(turns_to_summarize)
             if boundaries:
@@ -2210,6 +2257,15 @@ Write only the summary body. Do not include any preamble or prefix."""
         if self._topic_aware_enabled:
             _template_sections += self._TOPIC_AWARE_DIRECTIVE
 
+        _topic_preserve = ""
+        if self._topic_aware_enabled:
+            _topic_preserve = (
+                "PRESERVE the ## Topic Inventory table verbatim. "
+                "Add new rows for topics detected in NEW TURNS. "
+                "Mark topics not mentioned in NEW TURNS as 'stale' "
+                "instead of deleting them. "
+            )
+
         if self._previous_summary:
             # Iterative update: preserve existing info, add new progress
             prompt = f"""{_summarizer_preamble}
@@ -2222,7 +2278,7 @@ PREVIOUS SUMMARY:
 NEW TURNS TO INCORPORATE:
 {content_to_summarize}
 
-Update the summary using this exact structure. PRESERVE all existing information that is still relevant. ADD new completed actions to the numbered list (continue numbering). Move items from "In Progress" to "Completed Actions" when done. Move answered questions to "Resolved Questions". Update "Active State" to reflect current state. Remove information only if it is clearly obsolete. CRITICAL: Update "## Active Task" to reflect the user's most recent unfulfilled input — this includes any question, decision request, or discussion turn that the assistant has not yet answered. Only write "None" if the last exchange was fully resolved.
+Update the summary using this exact structure. PRESERVE all existing information that is still relevant. {_topic_preserve}ADD new completed actions to the numbered list (continue numbering). Move items from "In Progress" to "Completed Actions" when done. Move answered questions to "Resolved Questions". Update "Active State" to reflect current state. Remove information only if it is clearly obsolete. CRITICAL: Update "## Active Task" to reflect the user's most recent unfulfilled input — this includes any question, decision request, or discussion turn that the assistant has not yet answered. Only write "None" if the last exchange was fully resolved.
 
 {_template_sections}"""
         else:
@@ -2318,6 +2374,12 @@ This compaction should PRIORITISE preserving all information related to the focu
             # Redact the summary output as well — the summarizer LLM may
             # ignore prompt instructions and echo back secrets verbatim.
             summary = redact_sensitive_text(content.strip())
+            # Topic-aware fallback: inject rows for topics detected but
+            # missing from the LLM-produced summary.
+            if self._topic_aware_enabled and boundaries:
+                summary = self._inject_missing_topics(
+                    summary, turns_to_summarize, boundaries
+                )
             # Store for iterative updates on next compaction
             self._previous_summary = summary
             self._clear_compression_failure_cooldown()
