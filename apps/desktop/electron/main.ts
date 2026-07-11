@@ -1465,6 +1465,11 @@ function unwrapWindowsVenvHermesCommand(command, backendArgs) {
     return null
   }
 
+  // Prefer the base Python from pyvenv.cfg home on Windows (avoids
+  // locking .pyd files inside the venv, which blocks updates).
+  const basePython = resolveBasePythonFromVenvCfg(venvRoot)
+  const effectivePython = basePython || python
+
   const root = path.dirname(venvRoot)
 
   // Smoke-test the venv interpreter before trusting it. A venv whose update
@@ -1492,8 +1497,10 @@ function unwrapWindowsVenvHermesCommand(command, backendArgs) {
   }
 
   return {
-    label: `existing Hermes Python at ${python}`,
-    command: python,
+    label: basePython
+      ? `existing Hermes Python at ${python} (base: ${basePython})`
+      : `existing Hermes Python at ${python}`,
+    command: effectivePython,
     args: ['-m', 'hermes_cli.main', ...backendArgs],
     bootstrap: false,
     env: buildDesktopBackendEnv({
@@ -1891,6 +1898,43 @@ function getVenvSitePackagesEntries(venvRoot) {
   }
 
   return entries
+}
+
+/**
+ * Read pyvenv.cfg from a venv root and resolve the base Python interpreter.
+ *
+ * uv-created Windows venvs write ``pyvenv.cfg`` with a ``home`` key
+ * pointing at the base Python directory (e.g.
+ * ``C:\Users\me\AppData\Local\Programs\Python\Python311``).
+ * `venv/Scripts/python.exe` loads native ``.pyd`` extensions from the venv,
+ * which Windows locks while the process lives — blocking ``hermes update``.
+ * Using the base Python with ``PYTHONPATH`` set to include the source root
+ * and venv site-packages (already done by ``buildDesktopBackendEnv``)
+ * avoids those locks entirely.  Mirrors ``_resolve_detached_python`` in
+ * ``hermes_cli/gateway_windows.py``.
+ *
+ * Returns the path to the base ``python.exe``, or ``null`` when the venv
+ * is not uv-created, the config file can't be read, or the base Python
+ * doesn't exist at the expected location.
+ */
+function resolveBasePythonFromVenvCfg(venvRoot) {
+  if (!venvRoot || !IS_WINDOWS) return null
+
+  try {
+    const cfgPath = path.join(venvRoot, 'pyvenv.cfg')
+    const cfg = fs.readFileSync(cfgPath, 'utf8')
+
+    // PEP 405: ``home = <path>`` (case-insensitive).
+    const homeMatch = cfg.match(/^home\s*=\s*(.+)$/im)
+    if (!homeMatch) return null
+
+    const baseDir = homeMatch[1].trim()
+    const basePython = path.join(baseDir, 'python.exe')
+
+    return fileExists(basePython) ? basePython : null
+  } catch {
+    return null
+  }
 }
 
 function makeDashboardReadyFile() {
@@ -3339,11 +3383,18 @@ function createPythonBackend(root, label, backendArgs, options: any = {}) {
 // ensureRuntime() to create / refresh it before launch.
 function createActiveBackend(backendArgs) {
   const venvPython = getVenvPython(VENV_ROOT)
-  const command = fileExists(venvPython) ? venvPython : findSystemPython()
+
+  // On Windows, prefer the base Python from pyvenv.cfg home over the venv
+  // Python to avoid locking .pyd files inside the venv (blocks updates).
+  // Mirrors _resolve_detached_python in hermes_cli/gateway_windows.py.
+  const basePython = IS_WINDOWS ? resolveBasePythonFromVenvCfg(VENV_ROOT) : null
+  const command = basePython || (fileExists(venvPython) ? venvPython : findSystemPython())
 
   return {
     kind: 'python',
-    label: `Hermes at ${ACTIVE_HERMES_ROOT}`,
+    label: basePython
+      ? `Hermes at ${ACTIVE_HERMES_ROOT} (base Python)`
+      : `Hermes at ${ACTIVE_HERMES_ROOT}`,
     command,
     args: ['-m', 'hermes_cli.main', ...backendArgs],
     env: buildDesktopBackendEnv({

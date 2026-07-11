@@ -77,9 +77,45 @@ test('unwrapWindowsVenvHermesCommand smoke-tests the venv python before trusting
     'unwrap must probe the venv interpreter; returning it unprobed re-selects a broken venv ' +
       'forever (Retry/Repair loop on a mid-update venv missing e.g. python-dotenv)'
   )
+  assert.match(body, /effectivePython/, 'unwrap must prefer base Python when pyvenv.cfg has a home key')
   assert.match(
     body,
     /return null\s*\n\s*\}\s*\n\s*return \{/,
     'a failed probe must fall through (return null) so the resolver reaches the bootstrap rung'
+  )
+})
+
+test('resolveBasePythonFromVenvCfg reads pyvenv.cfg home and resolves base Python', () => {
+  const source = readMain()
+  assert.match(
+    source,
+    /function resolveBasePythonFromVenvCfg/,
+    'resolveBasePythonFromVenvCfg must exist in main.ts'
+  )
+  // Must parse the `home` key from pyvenv.cfg.
+  // Use indexOf to verify the regex pattern presence without regex-in-regex escaping.
+  const fnStart = source.indexOf('function resolveBasePythonFromVenvCfg')
+  const fnEnd = source.indexOf('\nfunction ', fnStart + 1)
+  const body = source.slice(fnStart, fnEnd === -1 ? undefined : fnEnd)
+  assert.ok(body.includes("cfg.match(/^home\\s*=\\s*(.+)$/im)"), "must parse the `home` key from pyvenv.cfg")
+  assert.ok(body.includes("path.join(baseDir, 'python.exe')"), "must join baseDir with python.exe on Windows")
+  assert.ok(body.includes('return null') && body.includes('catch'), "must return null on errors to fall back gracefully")
+})
+
+test('createActiveBackend calls resolveBasePythonFromVenvCfg on Windows', () => {
+  const source = readMain()
+  const fnStart = source.indexOf('function createActiveBackend(')
+  assert.notEqual(fnStart, -1, 'createActiveBackend must exist in main.ts')
+  const fnEnd = source.indexOf('\nfunction ', fnStart + 1)
+  const body = source.slice(fnStart, fnEnd === -1 ? undefined : fnEnd)
+  assert.match(
+    body,
+    /const basePython = IS_WINDOWS \? resolveBasePythonFromVenvCfg\(VENV_ROOT\) : null/,
+    'createActiveBackend must call resolveBasePythonFromVenvCfg on Windows'
+  )
+  assert.match(
+    body,
+    /const command = basePython \|\| \(fileExists\(venvPython\) \? venvPython : findSystemPython\(\)\)/,
+    'createActiveBackend must use basePython when available, falling back to venvPython then system Python'
   )
 })
