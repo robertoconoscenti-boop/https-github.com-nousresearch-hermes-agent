@@ -4478,6 +4478,37 @@ class AIAgent:
         runtime_key = getattr(entry, "runtime_api_key", None) or getattr(entry, "access_token", "")
         runtime_base = getattr(entry, "runtime_base_url", None) or getattr(entry, "base_url", None) or self.base_url
 
+        # Issue #61746: For Copilot, the persisted pool-entry ``base_url``
+        # may be stale (e.g. ``api.githubcopilot.com`` from before account-
+        # specific endpoint discovery, or the public default for an
+        # Enterprise account). The token exchange couples the API token
+        # with the account-specific endpoint, so we MUST re-resolve both
+        # from a single live exchange rather than trusting the entry.
+        # Otherwise the rotated credential is sent to the wrong host and
+        # rejected with 403, which marks a valid credential as exhausted.
+        if self.provider == "copilot":
+            try:
+                from hermes_cli.copilot_auth import get_copilot_api_token
+                # Use the raw token from the entry, not the (already-rotated)
+                # self.api_key — we want the exchange against the entry's
+                # credentials to learn its actual endpoint.
+                raw_token = (
+                    getattr(entry, "access_token", None)
+                    or getattr(entry, "runtime_api_key", None)
+                    or runtime_key
+                )
+                fresh_token, fresh_base = get_copilot_api_token(raw_token)
+                if fresh_base:
+                    runtime_base = fresh_base
+                if fresh_token and fresh_token != raw_token:
+                    runtime_key = fresh_token
+            except Exception as exc:
+                logger.debug(
+                    "Copilot credential rotation: live token exchange failed, "
+                    "falling back to entry.base_url. exc=%s",
+                    exc,
+                )
+
         if self.api_mode == "anthropic_messages":
             from agent.anthropic_adapter import build_anthropic_client, _is_oauth_token
 
