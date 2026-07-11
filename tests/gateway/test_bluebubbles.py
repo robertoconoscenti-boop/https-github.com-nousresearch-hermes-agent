@@ -356,6 +356,42 @@ class TestBlueBubblesHelpers:
         assert len(posts) == 1
         assert posts[0][0][0].endswith("/api/v1/chat/iMessage%3B-%3Buser%40example.com/typing?password=secret")
 
+        await adapter.stop_typing("user@example.com")
+
+    @pytest.mark.asyncio
+    async def test_typing_refreshes_until_stopped(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, typing_refresh_interval=1)
+        adapter.typing_refresh_interval = 0.01
+        adapter._private_api_enabled = True
+        adapter._helper_connected = True
+        posts = []
+        deletes = []
+
+        class Client:
+            async def post(self, *args, **kwargs):
+                posts.append((args, kwargs))
+
+            async def delete(self, *args, **kwargs):
+                deletes.append((args, kwargs))
+
+        adapter.client = Client()
+
+        async def fake_resolve_chat_guid(chat_id):
+            return "iMessage;-;user@example.com"
+
+        monkeypatch.setattr(adapter, "_resolve_chat_guid", fake_resolve_chat_guid)
+
+        await adapter.send_typing("user@example.com")
+        await asyncio.sleep(0.035)
+        await adapter.stop_typing("user@example.com")
+        posts_after_stop = len(posts)
+        await asyncio.sleep(0.025)
+
+        assert posts_after_stop >= 3
+        assert len(posts) == posts_after_stop
+        assert len(deletes) == 1
+        assert adapter._typing_refresh_tasks == {}
+
     @pytest.mark.asyncio
     async def test_send_typing_noops_when_configured_off(self, monkeypatch):
         adapter = _make_adapter(monkeypatch, typing_indicators=False)

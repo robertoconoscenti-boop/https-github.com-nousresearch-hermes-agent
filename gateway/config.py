@@ -1259,6 +1259,7 @@ def load_gateway_config() -> GatewayConfig:
                         "send_read_receipts",
                         "split_paragraph_replies",
                         "typing_indicators",
+                        "typing_refresh_interval",
                         "webhook_events",
                         "webhook_host",
                         "webhook_path",

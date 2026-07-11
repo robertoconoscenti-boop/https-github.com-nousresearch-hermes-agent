@@ -80,6 +80,7 @@ platforms:
     # Typing indicators default on. Set false to opt out if BlueBubbles/iMessage
     # leaves a stale typing bubble in your environment.
     typing_indicators: true
+    typing_refresh_interval: 4
 
     # Mark inbound iMessages read after processing.
     send_read_receipts: true

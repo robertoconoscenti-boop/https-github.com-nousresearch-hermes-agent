@@ -190,6 +190,14 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             extra.get("typing_indicators"),
             default=True,
         )
+        try:
+            self.typing_refresh_interval = max(
+                1.0,
+                float(extra.get("typing_refresh_interval", 4.0)),
+            )
+        except (TypeError, ValueError):
+            self.typing_refresh_interval = 4.0
+        self._typing_refresh_tasks: Dict[str, asyncio.Task] = {}
         self.auto_react = _bool_setting(
             extra.get("auto_react"),
             default=True,
@@ -523,6 +531,14 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         return True
 
     async def disconnect(self) -> None:
+        for task in self._typing_refresh_tasks.values():
+            task.cancel()
+        if self._typing_refresh_tasks:
+            await asyncio.gather(
+                *self._typing_refresh_tasks.values(), return_exceptions=True
+            )
+            self._typing_refresh_tasks.clear()
+
         # Unregister webhook only when this adapter owns the local listener.
         # Outbound-only one-shot senders may reuse the REST client while the
         # long-running gateway owns the listener; they must not remove that
@@ -952,22 +968,49 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     # Typing indicators
     # ------------------------------------------------------------------
 
+    async def _post_typing(self, chat_id: str) -> None:
+        if not self.client:
+            return
+        guid = await self._resolve_chat_guid(chat_id)
+        if guid:
+            encoded = quote(guid, safe="")
+            await self.client.post(
+                self._api_url(f"/api/v1/chat/{encoded}/typing"), timeout=5
+            )
+
+    async def _refresh_typing(self, chat_id: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.typing_refresh_interval)
+                if not self.client or not self._helper_connected:
+                    return
+                try:
+                    await self._post_typing(chat_id)
+                except Exception as exc:
+                    logger.debug("[bluebubbles] typing refresh failed: %s", exc)
+        except asyncio.CancelledError:
+            raise
+
     async def send_typing(self, chat_id: str, metadata=None) -> None:
         if not self.typing_indicators:
             return
         if not self._private_api_enabled or not self._helper_connected or not self.client:
             return
         try:
-            guid = await self._resolve_chat_guid(chat_id)
-            if guid:
-                encoded = quote(guid, safe="")
-                await self.client.post(
-                    self._api_url(f"/api/v1/chat/{encoded}/typing"), timeout=5
+            await self._post_typing(chat_id)
+            task = self._typing_refresh_tasks.get(chat_id)
+            if task is None or task.done():
+                self._typing_refresh_tasks[chat_id] = asyncio.create_task(
+                    self._refresh_typing(chat_id)
                 )
         except Exception as exc:
             logger.debug("[bluebubbles] send_typing failed: %s", exc)
 
     async def stop_typing(self, chat_id: str) -> None:
+        task = self._typing_refresh_tasks.pop(chat_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if not self.typing_indicators:
             return
         if not self._private_api_enabled or not self._helper_connected or not self.client:
