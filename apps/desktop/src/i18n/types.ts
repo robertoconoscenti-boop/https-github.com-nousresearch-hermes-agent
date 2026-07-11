@@ -311,11 +311,15 @@ export interface Translations {
       uiScaleDesc: (percent: number) => string
       translucencyTitle: string
       translucencyDesc: string
+      menuBarTransparencyTitle: string
+      menuBarTransparencyDesc: string
       embedsTitle: string
       embedsDesc: string
       embedsAsk: string
       embedsAlways: string
       embedsOff: string
+      menuBarCompanionTitle: string
+      menuBarCompanionDesc: string
       embedsReset: (count: number) => string
       product: string
       productDesc: string

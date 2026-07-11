@@ -15,12 +15,25 @@ import { cn } from '@/lib/utils'
 import { useSkinCommand } from '@/themes/use-skin-command'
 
 import { formatRefValue } from '../components/assistant-ui/directive-text'
-import { getSessionMessages, type SessionMessage, triggerCronJob } from '../hermes'
+import {
+  getCronJobs,
+  getSessionMessages,
+  type HermesConfigRecord,
+  type SessionMessage,
+  type SkillInfo,
+  triggerCronJob
+} from '../hermes'
 import { type ChatMessage, chatMessageText, preserveLocalAssistantErrors, toChatMessages } from '../lib/chat-messages'
+import {
+  broadcastActiveDesktopProfile,
+  onDesktopStateSync,
+  parseCronSyncValue,
+  parseNamedEnabledSyncValue
+} from '../lib/desktop-state-sync'
 import { storedSessionIdForNotification } from '../lib/session-ids'
 import { isMessagingSource } from '../lib/session-source'
 import { latestSessionTodos } from '../lib/todos'
-import { setCronFocusJobId } from '../store/cron'
+import { setCronFocusJobId, setCronJobs, updateCronJobs } from '../store/cron'
 import {
   $fileBrowserOpen,
   $panesFlipped,
@@ -46,7 +59,13 @@ import {
   setPetOverlaySubmitHandler
 } from '../store/pet-overlay'
 import { $filePreviewTarget, $previewTarget, closeActiveRightRailTab } from '../store/preview'
-import { $activeGatewayProfile, $freshSessionRequest, $profileScope, refreshActiveProfile } from '../store/profile'
+import {
+  $activeGatewayProfile,
+  $freshSessionRequest,
+  $profileScope,
+  normalizeProfileKey,
+  refreshActiveProfile
+} from '../store/profile'
 import { $startWorkSessionRequest, followActiveSessionCwd } from '../store/projects'
 import { $reviewOpen, REVIEW_PANE_ID } from '../store/review'
 import {
@@ -657,6 +676,107 @@ export function DesktopController() {
   // swap (background sockets persist), so the open→open effect won't re-run.
   const activeGatewayProfile = useStore($activeGatewayProfile)
   const lastGatewayProfileRef = useRef(activeGatewayProfile)
+
+  useEffect(() => {
+    if (isSecondaryWindow()) {
+      return
+    }
+
+    broadcastActiveDesktopProfile(activeGatewayProfile)
+
+    return onDesktopStateSync(message => {
+      if (message.type === 'active-profile-request') {
+        broadcastActiveDesktopProfile($activeGatewayProfile.get())
+
+        return
+      }
+
+      if (message.type !== 'changed') {
+        return
+      }
+
+      if (
+        message.profile &&
+        normalizeProfileKey(message.profile) !== normalizeProfileKey($activeGatewayProfile.get())
+      ) {
+        return
+      }
+
+      if (message.domain === 'model') {
+        void refreshCurrentModel(true)
+        void queryClient.invalidateQueries({ queryKey: ['model-options'] })
+
+        return
+      }
+
+      if (message.domain === 'config') {
+        void refreshHermesConfig()
+        void queryClient.invalidateQueries({ queryKey: ['hermes-config-record'] })
+
+        return
+      }
+
+      if (message.domain === 'cron') {
+        const changed = parseCronSyncValue(message.value)
+
+        if (changed) {
+          updateCronJobs(jobs =>
+            jobs.map(job => (job.id === changed.id ? ({ ...job, ...changed } as typeof job) : job))
+          )
+        }
+
+        void getCronJobs()
+          .then(setCronJobs)
+          .catch(() => undefined)
+
+        return
+      }
+
+      if (message.domain === 'skills') {
+        const changed = parseNamedEnabledSyncValue(message.value)
+
+        if (changed) {
+          queryClient.setQueryData<SkillInfo[]>(['skills-list'], current =>
+            current?.map(skill => (skill.name === changed.name ? { ...skill, enabled: changed.enabled } : skill))
+          )
+        }
+
+        void queryClient.invalidateQueries({ queryKey: ['skills-list'] })
+
+        return
+      }
+
+      if (message.domain === 'mcp') {
+        const changed = parseNamedEnabledSyncValue(message.value)
+
+        if (changed) {
+          queryClient.setQueryData<HermesConfigRecord>(['hermes-config-record'], current => {
+            const servers = current?.mcp_servers
+
+            if (!current || !servers || typeof servers !== 'object' || Array.isArray(servers)) {
+              return current
+            }
+
+            const server = (servers as Record<string, unknown>)[changed.name]
+
+            if (!server || typeof server !== 'object' || Array.isArray(server)) {
+              return current
+            }
+
+            return {
+              ...current,
+              mcp_servers: {
+                ...(servers as Record<string, unknown>),
+                [changed.name]: { ...(server as Record<string, unknown>), enabled: changed.enabled }
+              }
+            }
+          })
+        }
+
+        void queryClient.invalidateQueries({ queryKey: ['hermes-config-record'] })
+      }
+    })
+  }, [activeGatewayProfile, queryClient, refreshCurrentModel, refreshHermesConfig])
 
   useEffect(() => {
     if (activeGatewayProfile === lastGatewayProfileRef.current) {
