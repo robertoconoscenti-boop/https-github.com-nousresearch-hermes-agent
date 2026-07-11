@@ -338,17 +338,24 @@ def build_session_subprocess_env(base_env: "dict | None" = None) -> dict:
     Resolution per var:
     1. ContextVar value (set by ``set_session_vars``) -- overrides os.environ.
     2. ``os.environ`` fallback (CLI / cron / non-gateway paths that never call
-       ``set_session_vars``).
+       ``set_session_vars``) -- only consulted when the caller did not supply
+       an explicit ``base_env``, so a caller-provided base is never overridden
+       by the process environment.
     3. Omitted if absent from both.
 
     Returns a new dict; does not mutate the caller's env.
     """
     import os as _os
 
-    env = dict(base_env) if base_env is not None else {}
+    _caller_supplied_base = base_env is not None
+    env = dict(base_env) if _caller_supplied_base else dict(_os.environ)
     for var_name, var in _VAR_MAP.items():
         value = var.get()
         if value is _UNSET:
+            if _caller_supplied_base:
+                # Caller supplied the base env explicitly -- don't let
+                # os.environ override it for vars the ContextVar never set.
+                continue
             # Never set in this context -- fall back to os.environ.
             oval = _os.environ.get(var_name, "")
             if oval:
