@@ -267,6 +267,26 @@ def test_locale_catalogs_ship_in_both_wheel_and_sdist():
     assert on_disk, "expected locales/*.yaml catalogs on disk"
 
 
+def test_every_optional_mcp_manifest_is_declared_as_wheel_data_file():
+    """Each catalog entry must retain its directory in built wheels.
+
+    setuptools data-files flattens matches into the target directory, so a
+    shared glob would collide at optional-mcps/manifest.yaml. Require one
+    exact target and source declaration per on-disk entry.
+    """
+    data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    data_files = data["tool"]["setuptools"].get("data-files", {})
+    manifests = sorted((REPO_ROOT / "optional-mcps").glob("*/manifest.yaml"))
+
+    for manifest in manifests:
+        relative = manifest.relative_to(REPO_ROOT).as_posix()
+        target = manifest.parent.relative_to(REPO_ROOT).as_posix()
+        assert data_files.get(target) == [relative], (
+            f"pyproject [tool.setuptools.data-files] must declare "
+            f"{target!r} = [{relative!r}] so wheels ship this catalog entry"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Dependency-pin consistency: pyproject extras <-> tools/lazy_deps.py
 #
