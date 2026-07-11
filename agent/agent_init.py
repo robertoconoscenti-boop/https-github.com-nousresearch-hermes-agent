@@ -1616,7 +1616,9 @@ def init_agent(
         _allowed = _topic_aware_cfg.get("platforms", [])
         if isinstance(_allowed, list) and _allowed:
             _current_platform = (platform or "cli").lower()
-            if _current_platform in [p.lower() for p in _allowed]:
+            if _current_platform in [
+                p.lower() for p in _allowed if isinstance(p, str)
+            ]:
                 topic_aware_enabled = True
     codex_app_server_auto_compaction = str(
         _compression_cfg.get("codex_app_server_auto", "native") or "native"
