@@ -1859,11 +1859,16 @@ class AIAgent:
                 content = msg.get("content")
                 _row_timestamp = msg.get("timestamp")
                 # Apply the persist override to THIS row's written values only
-                # (never to the live dict). Match the original guard: text-only
-                # content is replaced; multimodal (list) content is left intact
-                # so image/audio blocks aren't clobbered by the text override.
+                # (never to the live dict). Text overrides still do not replace
+                # multimodal content, so attachment summaries are preserved.
+                # A structured override, however, is a clean copy of that same
+                # multimodal turn and must replace timestamp-rendered parts
+                # before the DB summary is built.
                 if _ov_idx == _msg_idx and msg.get("role") == "user":
-                    if _ov_content is not None and not isinstance(content, list):
+                    if _ov_content is not None and (
+                        not isinstance(content, list)
+                        or isinstance(_ov_content, list)
+                    ):
                         content = _ov_content
                     if _ov_timestamp is not None:
                         _row_timestamp = _ov_timestamp
