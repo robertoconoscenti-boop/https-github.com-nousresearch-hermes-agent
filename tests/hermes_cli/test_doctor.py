@@ -1490,12 +1490,15 @@ def test_npm_audit_fix_hint_avoids_crashing_workspace_flag(monkeypatch, tmp_path
     assert "lockfile bump" in out
 
 
+_UNSET = object()
+
+
 class TestDoctorHomebrewEntrypoint:
     """Command Installation: managed installs (Homebrew/uv-tool/pipx) must not
     warn about a missing venv — they ship their own entry point on PATH."""
 
     def _run_command_installation(self, monkeypatch, tmp_path, executable,
-                                   which_hermes=None, install_method=None,
+                                   which_hermes=_UNSET, install_method=None,
                                    is_uv=False):
         """Run doctor and return captured stdout."""
         project_root = tmp_path / "project"
@@ -1521,8 +1524,11 @@ class TestDoctorHomebrewEntrypoint:
                                 lambda *a, **kw: install_method)
             monkeypatch.setattr(_cfg, "is_uv_tool_install", lambda: is_uv)
 
-        # Optionally stub shutil.which so PATH lookup succeeds/fails
-        if which_hermes is not None:
+        # Optionally stub shutil.which so PATH lookup succeeds/fails. Always
+        # patch when the caller passes an explicit value (including None, for
+        # "hermes not on PATH") — otherwise the real environment's own
+        # `hermes` binary can leak into the test.
+        if which_hermes is not _UNSET:
             import shutil as _shutil
             monkeypatch.setattr(_shutil, "which",
                                 lambda cmd: which_hermes if cmd == "hermes" else None)
