@@ -8154,10 +8154,16 @@ def set_config_value(key: str, value: str):
     # _set_nested which preserves list-typed nodes; before #17876 the
     # inline navigation here silently overwrote lists with dicts.
 
-    # Convert value to appropriate type
-    if value.lower() in {'true', 'yes', 'on'}:
+    # Convert value to appropriate type.  Some documented string enums use
+    # words that are also accepted as boolean aliases; preserve those enum
+    # values before applying generic scalar coercion.
+    normalized_key = key.strip().lower()
+    normalized_value = value.lower()
+    if normalized_key == "display.pet.render_mode" and normalized_value == "off":
+        pass
+    elif normalized_value in {'true', 'yes', 'on'}:
         value = True
-    elif value.lower() in {'false', 'no', 'off'}:
+    elif normalized_value in {'false', 'no', 'off'}:
         value = False
     elif value.isdigit():
         value = int(value)
