@@ -1,21 +1,44 @@
 import { useStore } from '@nanostores/react'
-import { type MutableRefObject, useCallback, useEffect } from 'react'
+import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 
+import { desktopFsCacheKey } from '@/lib/desktop-fs'
 import { gatewayEventCompletedFileDiff } from '@/lib/gateway-events'
+import { normalizeOrLocalPreviewTarget } from '@/lib/local-preview'
 import {
   $previewTarget,
   $sessionPreviewRegistry,
+  $webPreviewTabs,
   beginPreviewServerRestart,
   completePreviewServerRestart,
   getSessionPreviewRecord,
+  previewWorkspaceScopeId,
   progressPreviewServerRestart,
   requestPreviewReload,
-  setPreviewTarget
+  setPreviewTarget,
+  setPreviewWorkspaceScope,
+  setSessionPreviewTarget
 } from '@/store/preview'
-import { $currentCwd } from '@/store/session'
+import { $activeGatewayProfile } from '@/store/profile'
+import { $connection, $currentCwd } from '@/store/session'
 import type { RpcEvent } from '@/types/hermes'
 
 type EventHandler = (event: RpcEvent) => void
+
+const MAX_ROUTED_PREVIEW_TOOL_IDS = 512
+
+function rememberRoutedPreviewToolId(ids: Set<string>, toolId: string) {
+  ids.add(toolId)
+
+  while (ids.size > MAX_ROUTED_PREVIEW_TOOL_IDS) {
+    const oldest = ids.values().next().value
+
+    if (typeof oldest !== 'string') {
+      break
+    }
+
+    ids.delete(oldest)
+  }
+}
 
 interface PreviewRoutingOptions {
   activeSessionIdRef: MutableRefObject<string | null>
@@ -31,12 +54,8 @@ function asRecord(payload: unknown): Record<string, unknown> {
   return payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {}
 }
 
-function activePreviewSessionId(
-  activeSessionIdRef: MutableRefObject<string | null>,
-  routedSessionId: string | null,
-  selectedStoredSessionId: string | null
-): string {
-  return selectedStoredSessionId || routedSessionId || activeSessionIdRef.current || ''
+function activePreviewSessionId(routedSessionId: string | null, selectedStoredSessionId: string | null): string {
+  return selectedStoredSessionId || routedSessionId || ''
 }
 
 export function usePreviewRouting({
@@ -48,8 +67,21 @@ export function usePreviewRouting({
   routedSessionId,
   selectedStoredSessionId
 }: PreviewRoutingOptions) {
+  const routedPreviewToolIdsRef = useRef(new Set<string>())
+  const activeGatewayProfile = useStore($activeGatewayProfile)
+  const connection = useStore($connection)
   const previewRegistry = useStore($sessionPreviewRegistry)
-  const previewSessionId = activePreviewSessionId(activeSessionIdRef, routedSessionId, selectedStoredSessionId)
+  const webPreviewTabs = useStore($webPreviewTabs)
+  const previewSessionId = activePreviewSessionId(routedSessionId, selectedStoredSessionId)
+  const previewConnectionKey = desktopFsCacheKey(connection)
+  const previewScopeId = previewWorkspaceScopeId(previewSessionId, previewConnectionKey, activeGatewayProfile)
+  const previewRouteRef = useRef({ currentView, scopeId: previewScopeId, sessionId: previewSessionId })
+  previewRouteRef.current = { currentView, scopeId: previewScopeId, sessionId: previewSessionId }
+
+  useEffect(() => {
+    setPreviewWorkspaceScope(previewSessionId, previewConnectionKey, activeGatewayProfile)
+    routedPreviewToolIdsRef.current.clear()
+  }, [activeGatewayProfile, previewConnectionKey, previewSessionId])
 
   // Restore a *user-opened* preview when its session becomes active. Tool
   // results no longer auto-register/open a preview — the inline preview card in
@@ -64,8 +96,10 @@ export function usePreviewRouting({
 
     const record = getSessionPreviewRecord(previewSessionId)
 
-    setPreviewTarget(record?.normalized ?? null)
-  }, [currentView, previewRegistry, previewSessionId])
+    const representedByWebTab = record ? webPreviewTabs.some(tab => tab.target.url === record.normalized.url) : false
+
+    setPreviewTarget(record && !representedByWebTab ? record.normalized : null)
+  }, [currentView, previewRegistry, previewSessionId, webPreviewTabs])
 
   const restartPreviewServer = useCallback(
     async (url: string, context?: string) => {
@@ -99,7 +133,19 @@ export function usePreviewRouting({
 
   const handleDesktopGatewayEvent = useCallback<EventHandler>(
     event => {
-      baseHandleGatewayEvent(event)
+      const payload = asRecord(event.payload)
+      const args = asRecord(payload.args)
+
+      const routingOnlyPreviewCompletion =
+        event.type === 'tool.complete' &&
+        payload.name === 'read_file' &&
+        args.preview === true &&
+        payload.preview_success === true &&
+        !Object.prototype.hasOwnProperty.call(payload, 'result')
+
+      if (!routingOnlyPreviewCompletion) {
+        baseHandleGatewayEvent(event)
+      }
 
       if (event.type === 'preview.restart.complete') {
         const { task_id, text } = asRecord(event.payload)
@@ -115,8 +161,57 @@ export function usePreviewRouting({
         }
       }
 
-      if (event.session_id && event.session_id !== activeSessionIdRef.current) {
+      const route = previewRouteRef.current
+
+      if (event.session_id && event.session_id !== route.sessionId) {
         return
+      }
+
+      const toolId = typeof payload.tool_id === 'string' ? payload.tool_id : ''
+      const path = typeof args.path === 'string' ? args.path.trim() : ''
+
+      if (
+        route.currentView === 'chat' &&
+        route.sessionId &&
+        event.type === 'tool.complete' &&
+        event.session_id === route.sessionId &&
+        payload.name === 'read_file' &&
+        args.preview === true &&
+        payload.preview_success === true &&
+        path &&
+        toolId &&
+        !routedPreviewToolIdsRef.current.has(toolId)
+      ) {
+        rememberRoutedPreviewToolId(routedPreviewToolIdsRef.current, toolId)
+        const cwd = $currentCwd.get() || currentCwd || undefined
+        const requestedSessionId = route.sessionId
+        const requestedScopeId = route.scopeId
+
+        void normalizeOrLocalPreviewTarget(path, cwd)
+          .then(target => {
+            const currentRoute = previewRouteRef.current
+
+            if (
+              !target ||
+              target.kind !== 'file' ||
+              currentRoute.currentView !== 'chat' ||
+              currentRoute.sessionId !== requestedSessionId ||
+              currentRoute.scopeId !== requestedScopeId
+            ) {
+              return
+            }
+
+            setSessionPreviewTarget(
+              requestedSessionId,
+              { ...target, renderMode: 'source', source: path },
+              'agent-request',
+              path
+            )
+          })
+          .catch(() => {
+            // Preview requests are optional UI affordances; normalization can
+            // fail on a disconnected remote backend without affecting the read.
+          })
       }
 
       // Only refresh an already-open live preview when a file changes; never
@@ -126,7 +221,7 @@ export function usePreviewRouting({
         requestPreviewReload()
       }
     },
-    [activeSessionIdRef, baseHandleGatewayEvent]
+    [baseHandleGatewayEvent, currentCwd]
   )
 
   return { handleDesktopGatewayEvent, restartPreviewServer }
