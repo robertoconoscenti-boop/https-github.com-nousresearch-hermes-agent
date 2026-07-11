@@ -5396,6 +5396,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not adapter:
             return False  # let default path handle it
 
+        # WhatsApp is a human conversation surface, not an operator console.
+        # A queued or interrupted turn must never produce gateway status text
+        # such as "Interrupting current task" in a contact's chat.  Let the
+        # normal queue path retain the actual message; the eventual response
+        # remains governed by the family/normal WhatsApp policy.
+        if event.source.platform == Platform.WHATSAPP:
+            logger.info(
+                "Suppressing busy-session acknowledgement for WhatsApp chat=%s",
+                event.source.chat_id or "unknown",
+            )
+            return False
+
         # --- Internal synthetic events must never interrupt/steer ---
         # Async-delegation completions (delegate_task(background=true)) and
         # background-process completions (terminal notify_on_complete) re-enter
