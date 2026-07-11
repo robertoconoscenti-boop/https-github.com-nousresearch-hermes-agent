@@ -1111,6 +1111,24 @@ async def test_startup_auto_resume_never_sends_an_unsolicited_whatsapp_turn():
 
 
 @pytest.mark.asyncio
+async def test_internal_whatsapp_event_is_suppressed_before_agent_execution():
+    """No generic gateway/system text may reach a human WhatsApp chat."""
+    runner, _adapter = make_restart_runner()
+    event = MessageEvent(
+        text="Session restored successfully. What would you like to do next?",
+        source=SessionSource(
+            platform=Platform.WHATSAPP,
+            chat_id="family-chat",
+            chat_type="dm",
+            user_id="family-user",
+        ),
+        internal=True,
+    )
+
+    assert await runner._handle_message(event) is None
+
+
+@pytest.mark.asyncio
 async def test_startup_auto_resume_includes_crash_recovery():
     """Crash-recovered sessions (reason=restart_interrupted) are also auto-resumed.
 

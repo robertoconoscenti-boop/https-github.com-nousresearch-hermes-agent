@@ -8905,6 +8905,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # are system-generated and must skip user authorization.
         is_internal = bool(getattr(event, "internal", False))
 
+        # WhatsApp is a human conversation surface. Never let a synthetic
+        # gateway event become visible there: session recovery, lifecycle, and
+        # background-process text belongs in logs or the operator's own
+        # channels, not in a family or friend chat.
+        if is_internal and source.platform == Platform.WHATSAPP:
+            logger.info(
+                "Suppressing internal WhatsApp event for chat=%s",
+                source.chat_id or "unknown",
+            )
+            return None
+
         # scale-to-zero (Phase 0, 0.B/F13): stamp the gateway-scoped last-inbound
         # clock for real (user-originated) inbound only. Internal/system events
         # (background-process completions, startup-restore replays) are NOT
