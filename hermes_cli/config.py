@@ -1483,6 +1483,11 @@ DEFAULT_CONFIG = {
                                       # and is prompted to produce per-topic
                                       # inventory. Best for messaging platforms
                                       # where one session spans many topics.
+            "platforms": [],          # When enabled is False, only these
+                                      # platforms get topic-aware compaction.
+                                      # Example: ["feishu", "weixin", "telegram"]
+                                      # Desktop/CLI are excluded for cache safety.
+                                      # Ignored when enabled is True.
         },
     },
 
