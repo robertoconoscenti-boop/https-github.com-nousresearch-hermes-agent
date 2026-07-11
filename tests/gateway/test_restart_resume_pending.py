@@ -1078,6 +1078,39 @@ async def test_startup_auto_resume_schedules_fresh_pending_sessions():
 
 
 @pytest.mark.asyncio
+async def test_startup_auto_resume_never_sends_an_unsolicited_whatsapp_turn():
+    """A restart must not expose gateway/session status to a human WhatsApp chat."""
+    runner, adapter = make_restart_runner()
+    source = SessionSource(
+        platform=Platform.WHATSAPP,
+        chat_id="family-chat",
+        chat_type="dm",
+        user_id="family-user",
+    )
+    pending_entry = SessionEntry(
+        session_key="agent:main:whatsapp:dm:family-chat",
+        session_id="sid",
+        created_at=datetime.now(),
+        updated_at=datetime.now(),
+        origin=source,
+        platform=Platform.WHATSAPP,
+        chat_type="dm",
+        resume_pending=True,
+        resume_reason="restart_timeout",
+        last_resume_marked_at=datetime.now(),
+    )
+    runner.session_store._entries = {pending_entry.session_key: pending_entry}
+    runner.adapters = {Platform.WHATSAPP: adapter}
+    adapter.handle_message = AsyncMock()
+
+    assert runner._schedule_resume_pending_sessions() == 0
+    await asyncio.sleep(0)
+
+    adapter.handle_message.assert_not_called()
+    assert pending_entry.resume_pending is True
+
+
+@pytest.mark.asyncio
 async def test_startup_auto_resume_includes_crash_recovery():
     """Crash-recovered sessions (reason=restart_interrupted) are also auto-resumed.
 

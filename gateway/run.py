@@ -6611,6 +6611,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 continue
 
             source = entry.origin
+            # WhatsApp is a human conversation surface: never synthesize an
+            # unsolicited resume turn there. A restart must not leak gateway
+            # state (for example, "Session restored successfully") into a
+            # person's chat. Keep the session resume-pending so the next real
+            # inbound message can continue it with the user's actual request.
+            if source.platform == Platform.WHATSAPP:
+                logger.info(
+                    "Skipping WhatsApp auto-resume for %s: system resume turns are suppressed",
+                    entry.session_key,
+                )
+                continue
             adapter = self._adapter_for_source(source)
             if adapter is None:
                 logger.debug(
