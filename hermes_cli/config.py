@@ -1476,6 +1476,14 @@ DEFAULT_CONFIG = {
                                       # session_search and recoverable, not deleted.
                                       # Default False during rollout; will flip on
                                       # after live validation.
+        "topic_aware": {
+            "enabled": False,         # Off by default (prompt-cache safe).
+                                      # When True, the summarizer receives
+                                      # content segmented by topic boundaries
+                                      # and is prompted to produce per-topic
+                                      # inventory. Best for messaging platforms
+                                      # where one session spans many topics.
+        },
     },
 
     # Kanban subsystem (orchestrator workers + dispatcher-driven child tasks).

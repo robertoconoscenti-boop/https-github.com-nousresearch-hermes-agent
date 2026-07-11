@@ -22,7 +22,7 @@ import logging
 import sqlite3
 import re
 import time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from agent.auxiliary_client import call_llm, _is_connection_error, aux_interrupt_protection
 from agent.context_engine import ContextEngine
@@ -308,6 +308,60 @@ def _content_length_for_budget(raw_content: Any) -> int:
             # dicts — dimensions don't matter, only whether it's an image.
             total += len(p.get("text", "") or "")
     return total
+
+
+# ── topic-aware compaction helpers ──
+
+_CLOSING_WORDS = frozenset({
+    "好的", "谢谢", "thanks", "done", "got it", "明白了",
+    "先这样", "了解了", "ok", "okay", "好的谢谢",
+})
+_OPENING_SIGNAL_WORDS = frozenset({
+    "帮我", "查一下", "分析", "看一下", "check", "review",
+    "download", "pull", "push", "run", "帮我查", "帮我看",
+})
+
+
+def _normalize_timestamp(ts: Any) -> Optional[float]:
+    """Normalize timestamp to epoch float, or None."""
+    if ts is None:
+        return None
+    if isinstance(ts, (int, float)):
+        return float(ts)
+    if isinstance(ts, str):
+        try:
+            from datetime import datetime
+            return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+        except Exception:
+            return None
+    try:
+        return ts.timestamp()
+    except Exception:
+        return None
+
+
+def _user_content(msg: Dict[str, Any]) -> str:
+    """Safe string extraction from user message content."""
+    c = msg.get("content")
+    if c is None:
+        return ""
+    if isinstance(c, str):
+        return c
+    if isinstance(c, list):
+        return " ".join(
+            part.get("text", "") if isinstance(part, dict) else str(part)
+            for part in c
+        )
+    return str(c)
+
+
+def _extract_entities(msg: Dict[str, Any]) -> Set[str]:
+    """Extract file paths and URLs from a message."""
+    content = _user_content(msg)
+    entities: Set[str] = set()
+    entities.update(re.findall(r'(?:/~|/\w)[/\w.-]+\.\w+', content))
+    entities.update(re.findall(r'https?://\S+', content))
+    return entities
 
 
 def _serialized_length_for_budget(value: Any) -> int:
@@ -1133,6 +1187,7 @@ class ContextCompressor(ContextEngine):
         api_mode: str = "",
         abort_on_summary_failure: bool = False,
         max_tokens: int | None = None,
+        topic_aware_enabled: bool = False,
     ):
         self.model = model
         self.base_url = base_url
@@ -1156,7 +1211,7 @@ class ContextCompressor(ContextEngine):
         # When False (default = historical behavior), insert a
         # deterministic "summary unavailable" handoff and drop the middle window.
         self.abort_on_summary_failure = abort_on_summary_failure
-
+        self._topic_aware_enabled = topic_aware_enabled
         self.context_length = get_model_context_length(
             model, base_url=base_url, api_key=api_key,
             config_context_length=config_context_length,
@@ -1894,6 +1949,95 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
         self.summary_model = ""  # empty = use main model
         self._clear_compression_failure_cooldown()  # no cooldown — retry immediately
 
+    # ── topic-aware compaction methods ──
+
+    _TOPIC_AWARE_DIRECTIVE = (
+        "\n## Topic Inventory\n"
+        "If the conversation spans MULTIPLE unrelated topics (stock analysis, "
+        "literature downloads, system maintenance, code review, etc.), list "
+        "each distinct topic with key facts and unresolved items.\n"
+        "Format per topic: - **<Topic Name>**: <key facts>. Pending: <items>.\n"
+        "If the conversation is a single continuous topic, omit this section."
+    )
+
+    def _detect_topic_boundaries(
+        self, turns: List[Dict[str, Any]]
+    ) -> List[int]:
+        """Return sorted unique turn indices where a new user topic starts.
+
+        Only user messages are considered as topic-start candidates.
+        Uses three low-cost heuristics (no LLM call):
+          1. Time gap > 2 hours since last user message.
+          2. Closing phrase in preceding user msg + opening signal in this one.
+          3. Entity set shift > 80% when pool >= 5 entities.
+        """
+        boundaries: List[int] = []
+        prev_ts: Optional[float] = None
+        prev_entities: Set[str] = set()
+        user_indices = [i for i, m in enumerate(turns) if m.get("role") == "user"]
+
+        for idx, i in enumerate(user_indices):
+            msg = turns[i]
+            ts = _normalize_timestamp(msg.get("timestamp"))
+
+            if idx == 0:
+                prev_ts = ts
+                prev_entities = _extract_entities(msg)
+                continue
+
+            # Rule 1 — time gap
+            if prev_ts is not None and ts is not None and ts - prev_ts > 7200:
+                boundaries.append(i)
+                prev_ts = ts
+                prev_entities = _extract_entities(msg)
+                continue
+
+            # Rule 2 — closing + opening spanning assistant/tool messages
+            prev_user_idx = user_indices[idx - 1]
+            prev_content = _user_content(turns[prev_user_idx])[-100:].lower()
+            cur_content = _user_content(msg)[:100].lower()
+            if any(kw in prev_content for kw in _CLOSING_WORDS) and any(
+                kw in cur_content for kw in _OPENING_SIGNAL_WORDS
+            ):
+                boundaries.append(i)
+                prev_ts = ts
+                prev_entities = set()
+                continue
+
+            # Rule 3 — entity shift (weak signal, high threshold)
+            cur_entities = _extract_entities(msg)
+            if prev_entities and cur_entities:
+                overlap = len(prev_entities & cur_entities)
+                total = len(prev_entities | cur_entities)
+                if total >= 5 and overlap / total < 0.2:
+                    boundaries.append(i)
+                    prev_ts = ts
+                    prev_entities = cur_entities
+                    continue
+
+            prev_ts = ts
+            prev_entities = cur_entities
+
+        return sorted(set(boundaries))
+
+    def _serialize_topics(
+        self, turns: List[Dict[str, Any]], boundaries: List[int]
+    ) -> str:
+        """Serialize turns grouped by topic segments."""
+        if not boundaries:
+            return self._serialize_for_summary(turns)
+        parts = []
+        start = 0
+        for seg, boundary in enumerate(boundaries, 1):
+            if boundary > start:
+                parts.append(f"\n=== TOPIC SEGMENT {seg} ===\n")
+                parts.append(self._serialize_for_summary(turns[start:boundary]))
+            start = boundary
+        if start < len(turns):
+            parts.append(f"\n=== TOPIC SEGMENT {len(boundaries)+1} ===\n")
+            parts.append(self._serialize_for_summary(turns[start:]))
+        return "".join(parts)
+
     def _generate_summary(
         self,
         turns_to_summarize: List[Dict[str, Any]],
@@ -1926,6 +2070,16 @@ Summary generation was unavailable, so this is a best-effort deterministic fallb
 
         summary_budget = self._compute_summary_budget(turns_to_summarize)
         content_to_summarize = self._serialize_for_summary(turns_to_summarize)
+
+        # Topic-aware compaction: detect multi-topic conversations and segment
+        # the serialized content so the summarizer sees each topic group.
+        # Gated behind config flag — default off for prompt-cache safety.
+        if self._topic_aware_enabled:
+            boundaries = self._detect_topic_boundaries(turns_to_summarize)
+            if boundaries:
+                content_to_summarize = self._serialize_topics(
+                    turns_to_summarize, boundaries
+                )
 
         # Current date for temporal anchoring (see ## Temporal Anchoring below).
         # Date-only granularity matches system_prompt.py:337 (PR #20451) and the
@@ -2050,6 +2204,11 @@ Be specific with file paths, commands, line numbers, and results.]
 Target ~{summary_budget} tokens. Be CONCRETE — include file paths, command outputs, error messages, line numbers, and specific values. Avoid vague descriptions like "made some changes" — say exactly what changed.
 {_temporal_anchoring_rule}
 Write only the summary body. Do not include any preamble or prefix."""
+
+        # When topic-aware compaction is enabled, inject the
+        # topic-inventory directive into the summarizer template.
+        if self._topic_aware_enabled:
+            _template_sections += self._TOPIC_AWARE_DIRECTIVE
 
         if self._previous_summary:
             # Iterative update: preserve existing info, add new progress
