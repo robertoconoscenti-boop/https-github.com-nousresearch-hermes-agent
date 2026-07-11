@@ -1,4 +1,4 @@
-import { asText } from '@/lib/text'
+import { asText, normalize } from '@/lib/text'
 import type { HermesConfigRecord, ToolsetInfo } from '@/types/hermes'
 
 import { BUILTIN_PERSONALITIES, ENUM_OPTIONS, PROVIDER_GROUPS } from './constants'
@@ -132,13 +132,77 @@ function personalityOptions(config: HermesConfigRecord): string[] {
   return [...new Set(['', ...BUILTIN_PERSONALITIES, ...customNames])]
 }
 
+// A user-declared command provider, mirroring the runtime discriminator
+// (`tts_tool.py:_is_command_provider_config` / `transcription_tools.py`): `type`
+// is OPTIONAL and case/space-insensitive (absent or normalizing to "command"),
+// and `command` MUST be a non-empty string. So a canonical block written as just
+// ``{ command: "curl …" }`` with no ``type:`` — a fully valid runtime provider
+// under ``providers.*`` — qualifies too, while built-in blocks (which carry
+// ``voice``/``model`` and no ``command``) and the ``providers`` container itself
+// (no ``command``) are skipped.
+function isCommandProvider(value: unknown): boolean {
+  if (value == null || typeof value !== 'object' || Array.isArray(value)) {
+    return false
+  }
+
+  const record = value as Record<string, unknown>
+  const type = normalize(record.type)
+
+  if (type !== '' && type !== 'command') {
+    return false
+  }
+
+  return typeof record.command === 'string' && record.command.trim() !== ''
+}
+
+// Names of user-defined command providers, so the settings dropdown can offer
+// them alongside the built-ins instead of only whichever one is currently active
+// (otherwise, once you switch away from a custom provider it drops off the list
+// and can only be reselected by hand-editing config.yaml).
+//
+// Mirrors the runtime's dual resolution (`tts_tool.py:_get_named_provider_config`,
+// `transcription_tools.py`): the CANONICAL location is nested —
+// ``tts.providers.<name>`` / ``stt.providers.<name>`` — with a back-compat
+// fallback to a top-level ``tts.<name>`` / ``stt.<name>`` block. We enumerate
+// both (deduped), keeping only sections that satisfy isCommandProvider.
+function commandProviderNames(config: HermesConfigRecord, section: 'tts' | 'stt'): string[] {
+  const names = new Set<string>()
+
+  for (const path of [`${section}.providers`, section]) {
+    const block = getNested(config, path)
+
+    if (!block || typeof block !== 'object' || Array.isArray(block)) {
+      continue
+    }
+
+    for (const [name, value] of Object.entries(block as Record<string, unknown>)) {
+      if (isCommandProvider(value)) {
+        names.add(name)
+      }
+    }
+  }
+
+  return [...names]
+}
+
 export function enumOptionsFor(
   key: string,
   value: unknown,
   config: HermesConfigRecord,
   dynamicOptions?: string[]
 ): string[] | undefined {
-  const opts = dynamicOptions ?? (key === 'display.personality' ? personalityOptions(config) : ENUM_OPTIONS[key])
+  let opts = dynamicOptions ?? (key === 'display.personality' ? personalityOptions(config) : ENUM_OPTIONS[key])
+
+  // Merge in user-defined command-type providers so custom local TTS/STT
+  // backends declared in config.yaml are selectable, not just the built-ins.
+  if (!dynamicOptions && opts && (key === 'tts.provider' || key === 'stt.provider')) {
+    const section = key.slice(0, 3) as 'tts' | 'stt'
+    const custom = commandProviderNames(config, section).filter(name => !opts!.includes(name))
+
+    if (custom.length > 0) {
+      opts = [...opts, ...custom]
+    }
+  }
 
   if (!opts) {
     return undefined
