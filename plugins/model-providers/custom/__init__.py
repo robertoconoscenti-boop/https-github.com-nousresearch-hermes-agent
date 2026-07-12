@@ -91,7 +91,11 @@ class CustomProfile(ProviderProfile):
             field = thinking_cfg["field"]
             subkey = thinking_cfg.get("subkey")
             if subkey:
-                extra_body[field] = {subkey: False}
+                nested = extra_body.get(field, {})
+                if not isinstance(nested, dict):
+                    nested = {}
+                nested[subkey] = False
+                extra_body[field] = nested
             else:
                 extra_body[field] = False
         else:
