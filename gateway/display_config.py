@@ -58,6 +58,12 @@ _GLOBAL_DEFAULTS: dict[str, Any] = {
     # live, just cleaned up after success so the chat doesn't fill up with
     # stale breadcrumbs. Failed runs leave bubbles in place as breadcrumbs.
     "cleanup_progress": False,
+    # Append a random feature-discovery tip (from hermes_cli.tips) to each
+    # long-running "⏳ Working — N min" heartbeat. Re-rolled every tick so
+    # a long task surfaces several tips. Off by default; opt in globally
+    # (display.heartbeat_tip: true) or per-platform
+    # (display.platforms.telegram.heartbeat_tip: true).
+    "heartbeat_tip": False,
 }
 
 # ---------------------------------------------------------------------------
@@ -252,6 +258,7 @@ def _normalise(setting: str, value: Any) -> Any:
         "busy_ack_detail",
         "busy_steer_ack_enabled",
         "thinking_progress",
+        "heartbeat_tip",
     }:
         if isinstance(value, str):
             val = value.strip().lower()
