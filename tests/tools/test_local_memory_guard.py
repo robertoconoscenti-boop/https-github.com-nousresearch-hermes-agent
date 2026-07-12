@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import os
+import shlex
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import MagicMock, Mock
 
 from tools.environments import local as local_env
 from tools.process_registry import ProcessRegistry, ProcessSession
@@ -19,7 +21,7 @@ def test_memory_guard_disabled_without_limit(monkeypatch):
         login=False,
         run_env={},
         cwd="/tmp",
-    ) == (None, None, None, None)
+    ) == (None, None, None, None, None)
 
 
 def test_memory_guard_disabled_when_systemd_run_unavailable(monkeypatch):
@@ -31,7 +33,123 @@ def test_memory_guard_disabled_when_systemd_run_unavailable(monkeypatch):
         login=False,
         run_env={},
         cwd="/tmp",
-    ) == (None, None, None, None)
+    ) == (None, None, None, None, None)
+
+
+def test_systemd_run_available_rejects_bus_failure(monkeypatch):
+    local_env._reset_systemd_run_available_cache()
+    monkeypatch.setattr(local_env.shutil, "which", lambda _: "/usr/bin/systemd-run")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp")
+    monkeypatch.setattr(local_env.os.path, "isdir", lambda _: True)
+    monkeypatch.setattr(local_env.uuid, "uuid4", lambda: Mock(hex="beef"))
+
+    def fake_run(*args, **kwargs):
+        return local_env.subprocess.CompletedProcess(
+            args=args[0],
+            returncode=0,
+            stdout="",
+            stderr="Failed to connect to bus: Operation not permitted",
+        )
+
+    monkeypatch.setattr(local_env.subprocess, "run", fake_run)
+    assert local_env._systemd_run_available() is False
+
+
+def test_systemd_run_available_runs_transient_unit_preflight(monkeypatch):
+    local_env._reset_systemd_run_available_cache()
+    monkeypatch.setattr(local_env.shutil, "which", lambda _: "/usr/bin/systemd-run")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp")
+    monkeypatch.setattr(local_env.os.path, "isdir", lambda _: True)
+    monkeypatch.setattr(local_env.uuid, "uuid4", lambda: Mock(hex="beef"))
+
+    def fake_run(*args, **kwargs):
+        command = args[0]
+        assert command[0] == "/usr/bin/systemd-run"
+        assert "--user" in command
+        assert "--wait" in command
+        assert "--unit" in command
+        assert command[-1] == "/bin/true"
+        assert "list-units" not in command
+        return local_env.subprocess.CompletedProcess(
+            args=command,
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(local_env.subprocess, "run", fake_run)
+    assert local_env._systemd_run_available() is True
+
+
+def test_systemd_run_available_reuses_cache_until_positive_ttl(monkeypatch):
+    local_env._reset_systemd_run_available_cache()
+    monkeypatch.setattr(local_env.shutil, "which", lambda _: "/usr/bin/systemd-run")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp")
+    monkeypatch.setattr(local_env.os.path, "isdir", lambda _: True)
+    monkeypatch.setattr(local_env.uuid, "uuid4", lambda: Mock(hex="beef"))
+
+    times = iter([100.0, 100.0, 161.0])
+    monkeypatch.setattr(local_env.time, "monotonic", lambda: next(times))
+
+    run_calls = []
+
+    def fake_run(*args, **kwargs):
+        run_calls.append(args[0])
+        return local_env.subprocess.CompletedProcess(
+            args=run_calls[-1],
+            returncode=0,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(local_env.subprocess, "run", fake_run)
+
+    assert local_env._systemd_run_available() is True
+    assert local_env._systemd_run_available() is True
+    assert local_env._systemd_run_available() is True
+    assert len(run_calls) == 2
+
+
+def test_systemd_run_available_rechecks_after_negative_ttl(monkeypatch):
+    local_env._reset_systemd_run_available_cache()
+    monkeypatch.setattr(local_env.shutil, "which", lambda _: "/usr/bin/systemd-run")
+    monkeypatch.setenv("XDG_RUNTIME_DIR", "/tmp")
+    monkeypatch.setattr(local_env.os.path, "isdir", lambda _: True)
+    monkeypatch.setattr(local_env.uuid, "uuid4", lambda: Mock(hex="beef"))
+
+    times = iter([200.0, 200.0, 211.0])
+    monkeypatch.setattr(local_env.time, "monotonic", lambda: next(times))
+
+    run_calls = []
+
+    def fake_run(*args, **kwargs):
+        run_calls.append(args[0])
+        return local_env.subprocess.CompletedProcess(
+            args=run_calls[-1],
+            returncode=1,
+            stdout="",
+            stderr="",
+        )
+
+    monkeypatch.setattr(local_env.subprocess, "run", fake_run)
+    assert local_env._systemd_run_available() is False
+    assert local_env._systemd_run_available() is False
+    assert local_env._systemd_run_available() is False
+    assert len(run_calls) == 2
+
+
+def test_systemd_run_available_absent_binary_does_not_cache(monkeypatch):
+    local_env._reset_systemd_run_available_cache()
+    which_calls = []
+
+    def fake_which(_):
+        which_calls.append(1)
+        return None
+
+    monkeypatch.setattr(local_env.shutil, "which", fake_which)
+    assert local_env._systemd_run_available() is False
+    assert local_env._systemd_run_available() is False
+    assert which_calls == [1, 1]
 
 
 def test_memory_guard_builds_transient_unit_without_secret_argv_leak(monkeypatch, tmp_path):
@@ -41,7 +159,7 @@ def test_memory_guard_builds_transient_unit_without_secret_argv_leak(monkeypatch
     monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
     monkeypatch.setattr(local_env.tempfile, "gettempdir", lambda: str(tmp_path))
 
-    argv, env, cwd, unit = local_env._maybe_wrap_with_systemd_memory_guard(
+    argv, env, cwd, unit, guard_files = local_env._maybe_wrap_with_systemd_memory_guard(
         cmd_string="echo $SECRET_VALUE",
         login=True,
         run_env={"SECRET_VALUE": "super secret", "OK_NAME": "ok", "BAD-NAME": "drop"},
@@ -68,18 +186,109 @@ def test_memory_guard_builds_transient_unit_without_secret_argv_leak(monkeypatch
     assert "super secret" not in rendered_argv
     assert "SECRET_VALUE" not in rendered_argv
 
-    scripts = [p for p in tmp_path.glob("hermes-memguard-*.sh") if "-env-" not in p.name]
+    assert guard_files is not None
+    assert len(guard_files) == 2
+    scripts = [tmp_path / script for script in guard_files if "hermes-memguard-" in script and "hermes-memguard-env-" not in script]
     env_files = list(tmp_path.glob("hermes-memguard-env-*.sh"))
     assert len(scripts) == 1
     assert len(env_files) == 1
+    script_path = scripts[0]
     env_text = env_files[0].read_text()
     assert "export SECRET_VALUE='super secret'" in env_text
     assert "export OK_NAME=ok" in env_text
     assert "BAD-NAME" not in env_text
-    script_text = scripts[0].read_text()
+    script_text = script_path.read_text()
     assert "source " in script_text
     assert "builtin cd -- '/work dir'" in script_text
-    assert "echo $SECRET_VALUE" in script_text
+    assert "exec " in script_text
+
+
+def test_memory_guard_executes_user_shell_in_background_wrapper(monkeypatch, tmp_path):
+    user_shell = "/usr/bin/zsh"
+    monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "256")
+    monkeypatch.setattr(local_env, "_systemd_run_available", lambda: True)
+    monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
+    monkeypatch.setattr(local_env.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    argv, _env, _cwd, unit, guard_files = local_env._maybe_wrap_with_systemd_memory_guard(
+        cmd_string="set +m; echo hi",
+        login=True,
+        run_env={},
+        cwd="/tmp",
+        shell=user_shell,
+    )
+
+    assert unit.startswith("hermes-terminal-")
+    assert guard_files is not None
+    script_text = Path(guard_files[0]).read_text()
+    assert f"exec {shlex.quote(user_shell)} -lic" in script_text
+
+
+def test_memory_guard_runs_non_login_shell_with_c(monkeypatch, tmp_path):
+    user_shell = "/usr/bin/zsh"
+    monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "256")
+    monkeypatch.setattr(local_env, "_systemd_run_available", lambda: True)
+    monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
+    monkeypatch.setattr(local_env.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    argv, _env, _cwd, _unit, guard_files = local_env._maybe_wrap_with_systemd_memory_guard(
+        cmd_string="echo hi",
+        login=False,
+        run_env={},
+        cwd="/tmp",
+        shell=user_shell,
+    )
+
+    assert guard_files is not None
+    script_path = Path(guard_files[0])
+    assert argv[-1] == str(script_path)
+    assert f"exec {shlex.quote(user_shell)} -c" in script_path.read_text()
+    assert f"exec {shlex.quote(user_shell)} -lc" not in script_path.read_text()
+
+
+def test_run_bash_falls_back_to_unguarded_when_systemd_wrapper_fails(monkeypatch, tmp_path):
+    env = object.__new__(local_env.LocalEnvironment)
+    env.cwd = str(tmp_path)
+    env.env = {}
+    env.timeout = 10
+
+    guard_script = tmp_path / "hermes-memguard-script.sh"
+    guard_env = tmp_path / "hermes-memguard-env-script.sh"
+    guard_script.write_text("script")
+    guard_env.write_text("env")
+
+    popen_calls = []
+
+    proc = MagicMock()
+    proc.pid = 1001
+    proc.stdout = iter([])
+    proc.stdin = MagicMock()
+    proc.poll.return_value = None
+
+    def fake_popen(*args, **kwargs):
+        popen_calls.append(args[0])
+        if len(popen_calls) == 1:
+            raise RuntimeError("systemd-run unavailable")
+        return proc
+
+    monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
+    monkeypatch.setattr(
+        local_env,
+        "_maybe_wrap_with_systemd_memory_guard",
+        lambda **kwargs: (["systemd-run", "--user", str(guard_script)], {"USER_ENV": "1"}, "/", "hermes-terminal-test.service", (str(guard_script), str(guard_env))),
+    )
+    monkeypatch.setattr(local_env.os, "getpgid", lambda _: 2002)
+    monkeypatch.setattr(local_env.subprocess, "Popen", fake_popen)
+
+    result = local_env.LocalEnvironment._run_bash(env, "echo hi", login=False)
+
+    assert len(popen_calls) == 2
+    assert popen_calls[0][0] == "systemd-run"
+    assert popen_calls[1][0] == "/bin/bash"
+    assert not guard_script.exists()
+    assert not guard_env.exists()
+    assert proc is result
+
 
 
 def test_memory_guard_invalid_limit_disables(monkeypatch, caplog):
@@ -91,7 +300,7 @@ def test_memory_guard_invalid_limit_disables(monkeypatch, caplog):
         login=False,
         run_env={},
         cwd="/tmp",
-    ) == (None, None, None, None)
+    ) == (None, None, None, None, None)
     assert "Invalid TERMINAL_LOCAL_MEMORY_MAX_MB" in caplog.text
 
 

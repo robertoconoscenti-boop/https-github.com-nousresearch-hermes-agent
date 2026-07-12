@@ -43,6 +43,7 @@ import uuid
 _IS_WINDOWS = platform.system() == "Windows"
 from tools.environments.local import (
     _find_shell,
+    _cleanup_systemd_memory_guard_files,
     _maybe_wrap_with_systemd_memory_guard,
     _resolve_safe_cwd,
     _sanitize_subprocess_env,
@@ -769,31 +770,51 @@ class ProcessRegistry:
 
         popen_args = [user_shell, "-lic", f"set +m; {command}"]
         popen_cwd = session.cwd
-        guard_args, guard_env, guard_cwd, guard_unit = _maybe_wrap_with_systemd_memory_guard(
+        guard_args, guard_env, guard_cwd, guard_unit, guard_files = _maybe_wrap_with_systemd_memory_guard(
             cmd_string=f"set +m; {command}",
             login=True,
             run_env=bg_env,
             cwd=session.cwd,
+            shell=user_shell,
         )
+        guard_enabled = guard_args is not None
+        original_args = [user_shell, "-lic", f"set +m; {command}"]
+        original_env = bg_env.copy()
+        original_cwd = popen_cwd
+
         if guard_args is not None:
             popen_args = guard_args
             bg_env = guard_env or os.environ.copy()
             popen_cwd = guard_cwd or "/"
             session.systemd_unit = guard_unit or ""
 
-        proc = subprocess.Popen(
-            popen_args,
-            text=True,
-            cwd=popen_cwd,
-            env=bg_env,
-            encoding="utf-8",
-            errors="replace",
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            stdin=subprocess.DEVNULL,
-            start_new_session=True,
-            **_popen_kwargs,
-        )
+        def _spawn() -> subprocess.Popen:
+            return subprocess.Popen(
+                popen_args,
+                text=True,
+                cwd=popen_cwd,
+                env=bg_env,
+                encoding="utf-8",
+                errors="replace",
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                start_new_session=True,
+                **_popen_kwargs,
+            )
+
+        try:
+            proc = _spawn()
+        except Exception:
+            if not guard_enabled:
+                raise
+            _cleanup_systemd_memory_guard_files(guard_files)
+            popen_args = original_args
+            bg_env = original_env
+            popen_cwd = original_cwd
+            guard_enabled = False
+            session.systemd_unit = ""
+            proc = _spawn()
 
         session.process = proc
         session.pid = proc.pid
