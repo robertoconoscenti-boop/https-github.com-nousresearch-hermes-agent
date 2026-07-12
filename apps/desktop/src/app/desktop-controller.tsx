@@ -47,7 +47,7 @@ import {
 } from '../store/pet-overlay'
 import { $filePreviewTarget, $previewTarget, closeActiveRightRailTab } from '../store/preview'
 import { $activeGatewayProfile, $freshSessionRequest, $profileScope, refreshActiveProfile } from '../store/profile'
-import { $startWorkSessionRequest, followActiveSessionCwd } from '../store/projects'
+import { $startWorkSessionRequest, followActiveSessionCwd, pickProjectFolder } from '../store/projects'
 import { $reviewOpen, REVIEW_PANE_ID } from '../store/review'
 import {
   $activeSessionId,
@@ -447,12 +447,20 @@ export function DesktopController() {
     [activeSessionIdRef, updateSessionState]
   )
 
-  const { refreshProjectBranch } = useCwdActions({
+  const { refreshProjectBranch, startProjectFromFolder } = useCwdActions({
     activeSessionId,
     activeSessionIdRef,
     onSessionRuntimeInfo: updateActiveSessionRuntimeInfo,
     requestGateway
   })
+
+  const chooseProjectFolderForDetachedChat = useCallback(async () => {
+    const folder = await pickProjectFolder()
+
+    if (folder) {
+      await startProjectFromFolder(folder)
+    }
+  }, [startProjectFromFolder])
 
   const { refreshHermesConfig, sttEnabled, voiceMaxRecordingSeconds } = useHermesConfig({
     activeSessionIdRef,
@@ -1193,6 +1201,7 @@ export function DesktopController() {
         key={currentCwd || 'no-cwd'}
         onActivateFile={path => composer.insertContextPathInlineRef(path)}
         onActivateFolder={path => composer.insertContextPathInlineRef(path, true)}
+        onStartProjectFromFolder={activeSessionId ? undefined : chooseProjectFolderForDetachedChat}
       />
     </Pane>
   )
