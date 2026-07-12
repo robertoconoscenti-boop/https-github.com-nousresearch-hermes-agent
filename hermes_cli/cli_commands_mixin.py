@@ -892,7 +892,7 @@ class CLICommandsMixin:
             if self._session_db:
                 current_title = self._session_db.get_session_title(self.session_id)
             base = current_title or "branch"
-            branch_title = self._session_db.get_next_title_in_lineage(base)
+            branch_title = self._session_db.get_next_title_in_lineage(base, source="cli")
 
         # Save the current session's state before branching
         parent_session_id = self.session_id
