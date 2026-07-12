@@ -812,3 +812,23 @@ class TestShippedCatalog:
             assert entry.name
             assert entry.description
             assert entry.transport.type in ("stdio", "http")
+
+    def test_arcade_agent_defaults_to_supported_analysis_workflow(self, monkeypatch):
+        """Arcade stays pinned to main and exposes its stable analysis workflow."""
+        monkeypatch.delenv("HERMES_OPTIONAL_MCPS", raising=False)
+        from hermes_cli.mcp_catalog import get_entry
+
+        entry = get_entry("arcade-agent")
+
+        assert entry is not None
+        assert entry.install is not None
+        assert entry.install.ref == "3d7f6130b22050979d2d18084a63bc6a932b9789"
+        assert entry.transport.command == "${INSTALL_DIR}/.venv/bin/arcade-mcp"
+        assert entry.tools.default_enabled == [
+            "summarize",
+            "parse",
+            "recover",
+            "detect_smells",
+            "compute_metrics",
+            "get_full_result",
+        ]
