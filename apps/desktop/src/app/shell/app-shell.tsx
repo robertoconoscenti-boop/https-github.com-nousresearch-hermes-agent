@@ -7,6 +7,7 @@ import { PaneShell } from '@/components/pane-shell'
 import { FloatingPet } from '@/components/pet/floating-pet'
 import { SidebarProvider } from '@/components/ui/sidebar'
 import { useMediaQuery } from '@/hooks/use-media-query'
+import { $desktopStatusbarMode } from '@/store/desktop-statusbar'
 import {
   $fileBrowserOpen,
   $panesFlipped,
@@ -80,6 +81,7 @@ export function AppShell({
   const narrowViewport = useMediaQuery(SIDEBAR_COLLAPSE_MEDIA_QUERY)
   const fileBrowserWidthOverride = useStore($paneWidthOverride(FILE_BROWSER_PANE_ID))
   const connection = useStore($connection)
+  const desktopStatusbarMode = useStore($desktopStatusbarMode)
   const viewportFullscreen = useSyncExternalStore(subscribeWindowSize, viewportIsFullscreen, () => false)
   const isFullscreen = Boolean(connection?.isFullscreen) || viewportFullscreen
   // Every secondary window (new-session scratch, subagent watch, cmd-click
@@ -217,7 +219,9 @@ export function AppShell({
 
         {/* The compact pop-out drops the statusbar — it's a scratch window, not
             the full shell. */}
-        {!isSecondaryWindow() && <StatusbarControls items={statusbarItems} leftItems={leftStatusbarItems} />}
+        {!isSecondaryWindow() && (
+          <StatusbarControls items={statusbarItems} leftItems={leftStatusbarItems} mode={desktopStatusbarMode} />
+        )}
       </main>
 
       {overlays}
