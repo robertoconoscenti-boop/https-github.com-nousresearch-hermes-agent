@@ -327,19 +327,22 @@ class GatewaySlashCommandsMixin:
         return EphemeralReply(f"{header}{_tip_line}")
 
     async def _handle_profile_command(self, event: MessageEvent) -> str:
-        """Handle /profile — show active profile name and home directory."""
-        from hermes_constants import display_hermes_home
-        from hermes_cli.profiles import get_active_profile_name
+        """Handle /profile — show, list, or switch profiles."""
+        import shlex
 
-        display = display_hermes_home()
-        profile_name = get_active_profile_name()
+        from hermes_cli.profile_slash import handle_profile_slash
 
-        lines = [
-            t("gateway.profile.header", profile=profile_name),
-            t("gateway.profile.home", home=display),
-        ]
+        text = getattr(event, "text", "") or ""
+        try:
+            parts = shlex.split(text)
+        except ValueError:
+            parts = text.split()
+        args = parts[1:] if parts else []
 
-        return "\n".join(lines)
+        try:
+            return handle_profile_slash(args, markdown=True)
+        except (FileNotFoundError, ValueError) as exc:
+            return f"Error: {exc}"
 
     async def _handle_whoami_command(self, event: MessageEvent) -> str:
         """Handle /whoami — show the user's slash command access on this scope.
