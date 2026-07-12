@@ -90,6 +90,27 @@ export interface Translations {
     off: string
   }
 
+  editorSearch: {
+    find: string
+    replace: string
+    findReplace: string
+    next: string
+    previous: string
+    selectAll: string
+    matchCase: string
+    regexp: string
+    wholeWord: string
+    replaceAll: string
+    close: string
+    noResults: string
+    invalidRegex: string
+    currentMatch: string
+    onLine: string
+    replacedMatchOnLine: string
+    replacedMatches: string
+    matchCount: (current: number, total: number) => string
+  }
+
   fileMenu: {
     revealFinder: string
     revealExplorer: string
@@ -98,11 +119,16 @@ export interface Translations {
     copyPath: string
     copyRelativePath: string
     rename: string
+    move: string
     delete: string
     renameTitle: string
     renameLabel: string
+    moveTitle: (name: string) => string
+    moveLabel: string
+    moveConfirm: string
     deleteTitle: (name: string) => string
     deleteBody: string
+    deleteRemoteBody: string
     pathCopied: string
   }
 
@@ -1779,6 +1805,22 @@ export interface Translations {
     remotePickerSelect: string
     folderTip: (cwd: string) => string
     openFolder: string
+    back: string
+    forward: string
+    up: string
+    sessionRoot: string
+    currentLocation: string
+    location: string
+    chooseFolder: string
+    newFile: string
+    newFolder: string
+    fileName: string
+    folderName: string
+    createFile: string
+    createFolder: string
+    couldNotOpenLocation: string
+    createdFile: (name: string) => string
+    createdFolder: (name: string) => string
     refreshTree: string
     collapseAll: string
     previewUnavailable: string
