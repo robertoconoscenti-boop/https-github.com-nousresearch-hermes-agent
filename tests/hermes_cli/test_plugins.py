@@ -189,6 +189,33 @@ class TestPluginMissingEnvWarnings:
             for r in caplog.records
         ), caplog.text
 
+    def test_extra_registration_no_zero_warning(self, tmp_path, monkeypatch, caplog):
+        """A plugin that registers only a non-tool/hook surface (here a skill,
+        standing in for provider-only plugins like plugins/image_gen/fal) must
+        NOT get the zero-registration warning (#2768 review)."""
+        plugins_dir = tmp_path / "hermes_test" / "plugins"
+        skill_md = plugins_dir / "provider_plugin" / "MY_SKILL.md"
+        _make_plugin_dir(
+            plugins_dir,
+            "provider_plugin",
+            register_body=(
+                "from pathlib import Path\n"
+                "    ctx.register_skill('extra', "
+                "Path(__file__).parent / 'MY_SKILL.md')"
+            ),
+        )
+        skill_md.write_text("# skill\nbody\n")
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes_test"))
+
+        mgr = PluginManager()
+        with caplog.at_level(logging.WARNING):
+            mgr.discover_and_load()
+
+        assert not any(
+            "provider_plugin" in r.getMessage() and "zero tools" in r.getMessage()
+            for r in caplog.records
+        ), caplog.text
+
 
 # ── TestPluginDiscovery ────────────────────────────────────────────────────
 
