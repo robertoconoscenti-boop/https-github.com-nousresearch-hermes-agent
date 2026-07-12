@@ -545,8 +545,9 @@ class HermesACPAgent(acp.Agent):
         if conn is None or (task is not None and not task.done()):
             return
         try:
+            loop = asyncio.get_running_loop()
             coroutine = self._background_notification_loop(conn)
-            created = asyncio.get_running_loop().create_task(coroutine)
+            created = loop.create_task(coroutine)
             if not asyncio.isfuture(created):
                 coroutine.close()
                 self._background_notification_task = None
