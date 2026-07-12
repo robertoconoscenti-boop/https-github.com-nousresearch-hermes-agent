@@ -197,7 +197,12 @@ export function useComposerQueue({
 
       try {
         const accepted = await Promise.resolve(
-          onSubmit(entry.text, { attachments: entry.attachments, fromQueue: true })
+          onSubmit(entry.text, {
+            attachments: entry.attachments,
+            fromQueue: true,
+            messageId: entry.id,
+            submittedAt: entry.queuedAt
+          })
         )
 
         if (accepted === false) {
