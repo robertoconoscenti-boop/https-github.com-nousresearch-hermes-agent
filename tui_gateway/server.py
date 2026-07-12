@@ -8544,11 +8544,10 @@ def _(rid, params: dict) -> dict:
     explicit_message_id = (
         str(raw_message_id).strip() if raw_message_id is not None else None
     ) or None
-    message_id = (
-        explicit_message_id
-        if explicit_message_id is not None
-        else str(rid) if rid is not None else None
-    )
+    # JSON-RPC request ids are transport-local sequence numbers that may be
+    # reused after reconnect. Only a client-supplied stable source id belongs
+    # in canonical history / SessionDB platform_message_id.
+    message_id = explicit_message_id
     session, err = _sess_nowait(params, rid)
     if err:
         return err
