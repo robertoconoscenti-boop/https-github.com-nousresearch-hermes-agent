@@ -32,6 +32,7 @@ from agent.model_metadata import (
     estimate_messages_tokens_rough,
 )
 from agent.redact import redact_sensitive_text
+from utils import base_url_host_matches
 
 logger = logging.getLogger(__name__)
 
@@ -2757,12 +2758,20 @@ This compaction should PRIORITISE preserving all information related to the focu
             if available_tail > 1 else 0
         )
         soft_ceiling = int(token_budget * 1.5)
+        # Per-message token cap: a single oversized message (50K-char browser
+        # fetch, terminal dump) must not consume the entire tail budget by
+        # itself.  Each message's contribution to ``accumulated`` is capped so
+        # oversized messages are still INCLUDED in the tail (visible to the
+        # model) but don't CROWD OUT other messages behind them, which would
+        # create an artificially short tail and push the cut point close to
+        # the head — making the middle too small to justify an LLM call.
+        per_message_cap = max(1, token_budget // max(1, min(self.protect_last_n, _MAX_TAIL_MESSAGE_FLOOR)))
         accumulated = 0
         cut_idx = n  # start from beyond the end
 
         for i in range(n - 1, head_end - 1, -1):
             msg = messages[i]
-            msg_tokens = _estimate_msg_budget_tokens(msg)
+            msg_tokens = min(_estimate_msg_budget_tokens(msg), per_message_cap)
             # Stop once we exceed the soft ceiling (unless we haven't hit min_tail yet)
             if accumulated + msg_tokens > soft_ceiling and (n - i) >= min_tail:
                 break
@@ -2788,7 +2797,7 @@ This compaction should PRIORITISE preserving all information related to the focu
             raw_accumulated = 0
             for j in range(n - 1, head_end - 1, -1):
                 raw_msg = messages[j]
-                raw_tok = _estimate_msg_budget_tokens(raw_msg)
+                raw_tok = min(_estimate_msg_budget_tokens(raw_msg), per_message_cap)
                 if raw_accumulated + raw_tok > raw_budget and (n - j) >= min_tail:
                     cut_idx = j
                     break
@@ -2828,15 +2837,108 @@ This compaction should PRIORITISE preserving all information related to the focu
     # ------------------------------------------------------------------
 
     def has_content_to_compress(self, messages: List[Dict[str, Any]]) -> bool:
-        """Return True if there is a non-empty middle region to compact.
+        """Return True when there is a meaningful middle region to compact.
 
         Overrides the ABC default so the gateway ``/compress`` guard can
         skip the LLM call when the transcript is still entirely inside
         the protected head/tail.
+
+        Also returns False when the middle section is too small to justify
+        an LLM summarisation call — mirrors the pre-LLM feasibility check
+        in ``compress()`` so the gateway ``/compress`` text reports "nothing
+        to compress" rather than firing a no-progress summary call.
         """
         compress_start = self._align_boundary_forward(messages, self._protect_head_size(messages))
         compress_end = self._find_tail_cut_by_tokens(messages, compress_start)
-        return compress_start < compress_end
+        if compress_start >= compress_end:
+            return False
+        middle_tokens = estimate_messages_tokens_rough(messages[compress_start:compress_end])
+        if middle_tokens < int(self.threshold_tokens * 0.1):
+            return False
+        return True
+
+    @staticmethod
+    def _needs_reasoning_content_pad(provider: str, model: str, base_url: str) -> bool:
+        """Return True when the provider/model enforces reasoning_content echo-back.
+
+        Mirrors AIAgent._needs_thinking_reasoning_pad() from run_agent.py.
+        DeepSeek V4 thinking, Kimi/Moonshot thinking, and Xiaomi MiMo thinking
+        all require ``reasoning_content`` on every assistant tool-call message;
+        omitting it causes HTTP 400 on replay.
+        """
+        provider_lower = (provider or "").lower()
+        model_lower = (model or "").lower()
+
+        # DeepSeek
+        if (
+            provider_lower == "deepseek"
+            or "deepseek" in model_lower
+            or base_url_host_matches(base_url, "api.deepseek.com")
+        ):
+            return True
+
+        # Kimi / Moonshot
+        if provider_lower in {"kimi-coding", "kimi-coding-cn"}:
+            return True
+        if (
+            base_url_host_matches(base_url, "api.kimi.com")
+            or base_url_host_matches(base_url, "moonshot.ai")
+            or base_url_host_matches(base_url, "moonshot.cn")
+        ):
+            return True
+
+        # Xiaomi MiMo
+        if (
+            provider_lower == "xiaomi"
+            or "mimo" in model_lower
+            or base_url_host_matches(base_url, "api.xiaomimimo.com")
+            or base_url_host_matches(base_url, "xiaomimimo.com")
+        ):
+            return True
+
+        return False
+
+    def _ensure_reasoning_content_on_tool_calls(self, messages: List[Dict[str, Any]]) -> None:
+        """Ensure every assistant tool-call message carries reasoning_content.
+
+        DeepSeek V4 thinking, Kimi/Moonshot thinking, and Xiaomi MiMo thinking
+        all require ``reasoning_content`` on every assistant tool-call message
+        when the history is replayed. Without it, the next API call fails with
+        HTTP 400 ("The reasoning_content in the thinking mode must be passed
+        back to the API").
+
+        This is the compression-rebuild counterpart of
+        ``copy_reasoning_content_for_api()`` in agent_runtime_helpers.py.
+        Compressed messages are persisted to the session DB and may be loaded
+        by paths that don't go through the main loop's API message building
+        (which already handles reasoning_content via
+        ``_copy_reasoning_content_for_api``). Making the compressed messages
+        self-healing here is defense-in-depth.
+        """
+        if not self._needs_reasoning_content_pad(self.provider, self.model, self.base_url):
+            return
+
+        patched = 0
+        for msg in messages:
+            if msg.get("role") != "assistant":
+                continue
+            if not msg.get("tool_calls"):
+                continue
+            existing = msg.get("reasoning_content")
+            if isinstance(existing, str) and existing.strip():
+                continue
+            # Inject a single space — DeepSeek V4 Pro rejects empty string
+            # with HTTP 400 ("The reasoning content in the thinking mode must
+            # be passed back to the API"). A space satisfies non-empty checks
+            # everywhere without leaking fabricated reasoning. Refs #17341.
+            msg["reasoning_content"] = " "
+            patched += 1
+
+        if patched and not self.quiet_mode:
+            logger.info(
+                "Compression: patched reasoning_content on %d assistant tool-call message(s)",
+                patched,
+            )
 
     # ------------------------------------------------------------------
     # Main compression entry point
@@ -2947,6 +3049,28 @@ This compaction should PRIORITISE preserving all information related to the focu
             return messages
 
         turns_to_summarize = messages[compress_start:compress_end]
+
+        # Pre-LLM feasibility check: if the middle section is too small to
+        # yield meaningful token savings, skip the expensive LLM summarization
+        # call.  Without this guard a tool-heavy session where the protected
+        # tail already holds most of the tokens can burn 500+ seconds on a
+        # summary call that replaces a few lightweight messages, leaving the
+        # total token count essentially unchanged.
+        middle_tokens = estimate_messages_tokens_rough(turns_to_summarize)
+        if middle_tokens < int(self.threshold_tokens * 0.1):
+            self._ineffective_compression_count += 1
+            if not self.quiet_mode:
+                logger.warning(
+                    "Compression skipped: middle section (%d tokens at indices "
+                    "%d-%d) is less than 10%% of threshold (%d tokens) — "
+                    "skipping LLM summarization to avoid no-progress call. "
+                    "ineffective_compression_count=%d",
+                    middle_tokens, compress_start, compress_end,
+                    self.threshold_tokens,
+                    self._ineffective_compression_count,
+                )
+            return messages
+
         # A persisted handoff summary can sit in the protected head after a
         # resume (commonly immediately after the system prompt). Search from
         # the first non-system message through the compression window so we can
@@ -3240,5 +3364,13 @@ This compaction should PRIORITISE preserving all information related to the focu
         # future copy site cannot re-leak the marker into the child-session flush.
         _strip_persistence_markers(compressed)
         self._last_compression_made_progress = True
+
+        # Ensure every assistant tool-call message carries reasoning_content
+        # for providers that enforce the echo-back (DeepSeek, Kimi, MiMo).
+        # Compressed messages are persisted to the session DB and may be loaded
+        # by paths outside the main loop's API message building, which already
+        # handles this via _copy_reasoning_content_for_api. Self-healing here
+        # is defense-in-depth.
+        self._ensure_reasoning_content_on_tool_calls(compressed)
 
         return compressed

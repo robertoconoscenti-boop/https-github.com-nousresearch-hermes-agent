@@ -6195,6 +6195,91 @@ def _convert_openai_images_to_anthropic(messages: list) -> list:
 
 
 
+def _ensure_reasoning_content_on_tool_calls(
+    provider: str,
+    model: str,
+    base_url: str,
+    messages: list,
+) -> int:
+    """Ensure every assistant tool-call message carries reasoning_content.
+
+    DeepSeek V4 thinking, Kimi/Moonshot thinking, and Xiaomi MiMo thinking
+    all require ``reasoning_content`` on every assistant tool-call message
+    when the history is replayed. Without it, the next API call fails with
+    HTTP 400.
+
+    This is the auxiliary-client counterpart of
+    ``copy_reasoning_content_for_api()`` in agent_runtime_helpers.py.
+    Auxiliary tasks (compression, session search, etc.) may receive
+    conversation history that includes assistant tool-call messages; if
+    the resolved provider enforces the echo-back, those messages must
+    carry ``reasoning_content``.
+
+    Returns the number of messages patched.
+    """
+    provider_lower = (provider or "").lower()
+    model_lower = (model or "").lower()
+
+    # Check if this provider/model needs the reasoning_content echo-back
+    needs_pad = False
+
+    # DeepSeek
+    if (
+        provider_lower == "deepseek"
+        or "deepseek" in model_lower
+        or base_url_host_matches(base_url, "api.deepseek.com")
+    ):
+        needs_pad = True
+
+    # Kimi / Moonshot
+    if not needs_pad:
+        if provider_lower in {"kimi-coding", "kimi-coding-cn"}:
+            needs_pad = True
+        elif (
+            base_url_host_matches(base_url, "api.kimi.com")
+            or base_url_host_matches(base_url, "moonshot.ai")
+            or base_url_host_matches(base_url, "moonshot.cn")
+        ):
+            needs_pad = True
+
+    # Xiaomi MiMo
+    if not needs_pad:
+        if (
+            provider_lower == "xiaomi"
+            or "mimo" in model_lower
+            or base_url_host_matches(base_url, "api.xiaomimimo.com")
+            or base_url_host_matches(base_url, "xiaomimimo.com")
+        ):
+            needs_pad = True
+
+    if not needs_pad:
+        return 0
+
+    patched = 0
+    for msg in messages:
+        if msg.get("role") != "assistant":
+            continue
+        if not msg.get("tool_calls"):
+            continue
+        existing = msg.get("reasoning_content")
+        if isinstance(existing, str) and existing.strip():
+            continue
+        # Inject a single space — DeepSeek V4 Pro rejects empty string
+        # with HTTP 400. A space satisfies non-empty checks everywhere
+        # without leaking fabricated reasoning. Refs #17341.
+        msg["reasoning_content"] = " "
+        patched += 1
+
+    if patched:
+        logger.info(
+            "Auxiliary: patched reasoning_content on %d assistant tool-call message(s) "
+            "(provider=%s model=%s)",
+            patched, provider, model,
+        )
+
+    return patched
+
+
 def _build_call_kwargs(
     provider: str,
     model: str,
@@ -6293,6 +6378,13 @@ def _build_call_kwargs(
         merged_extra.setdefault("tags", []).extend(_nous_portal_tags())
     if merged_extra:
         kwargs["extra_body"] = merged_extra
+
+    # Ensure every assistant tool-call message carries reasoning_content
+    # for providers that enforce the echo-back (DeepSeek, Kimi, MiMo).
+    # Auxiliary tasks may receive conversation history that includes
+    # assistant tool-call messages; if the resolved provider enforces
+    # the echo-back, those messages must carry reasoning_content.
+    _ensure_reasoning_content_on_tool_calls(provider, model, base_url or "", messages)
 
     return kwargs
 
