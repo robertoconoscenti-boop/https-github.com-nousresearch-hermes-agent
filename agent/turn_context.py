@@ -251,6 +251,15 @@ def build_turn_context(
     turn_id = f"{agent.session_id or 'session'}:{effective_task_id}:{uuid.uuid4().hex[:8]}"
     agent._current_turn_id = turn_id
     agent._current_api_request_id = ""
+    # P2.1 host contract: a turn-scoped execution_id tagged onto every ordinary
+    # per-turn hook so plugins can tell live turns from background forks without
+    # prompt-text/turn-id heuristics. The fork overrides this (sets its own
+    # before run_conversation), so only seed it when the agent has not already
+    # been tagged by the caller (e.g. background_review sets _execution_kind).
+    if not getattr(agent, "_execution_id", None):
+        agent._execution_id = uuid.uuid4().hex
+    if not hasattr(agent, "_execution_kind"):
+        agent._execution_kind = "live"
 
     # Reset retry counters and iteration budget at the start of each turn.
     agent._invalid_tool_retries = 0
@@ -362,6 +371,8 @@ def build_turn_context(
             conversation_history=list(messages),
             platform=getattr(agent, "platform", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
+            execution_kind=getattr(agent, "_execution_kind", "live"),
+            execution_id=getattr(agent, "_execution_id", None),
         )
         user_message = _compose_pre_persist_returns(user_message, _pp)
         # Returns are 'pre_persist' by contract — they must reach the persisted
@@ -556,6 +567,8 @@ def build_turn_context(
             model=agent.model,
             platform=getattr(agent, "platform", None) or "",
             sender_id=getattr(agent, "_user_id", None) or "",
+            execution_kind=getattr(agent, "_execution_kind", "live"),
+            execution_id=getattr(agent, "_execution_id", None),
         )
         _ctx_parts: list[str] = []
         # Spill oversized per-hook context to disk so a runaway plugin
