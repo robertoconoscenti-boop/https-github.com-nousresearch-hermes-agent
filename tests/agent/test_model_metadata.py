@@ -357,8 +357,8 @@ class TestDefaultContextLengths:
 class TestCodexOAuthContextLength:
     """ChatGPT Codex OAuth imposes lower context limits than the direct
     OpenAI API for the same slugs. Verified Apr 2026 via live probe of
-    chatgpt.com/backend-api/codex/models: most models return 272k, while
-    models.dev reports 1.05M for gpt-5.5/gpt-5.4 and 400k for the rest.
+    chatgpt.com/backend-api/codex/models: legacy models return 272k,
+    GPT-5.6 returns 372k, and models.dev reports larger direct-API limits.
     (Known exception: gpt-5.3-codex-spark is 128k.)
     """
 
@@ -374,6 +374,9 @@ class TestCodexOAuthContextLength:
         from agent.model_metadata import get_model_context_length
 
         expected = {
+            "gpt-5.6-sol": 372_000,
+            "gpt-5.6-terra": 372_000,
+            "gpt-5.6-luna": 372_000,
             "gpt-5.5": 272_000,
             "gpt-5.4": 272_000,
             "gpt-5.4-mini": 272_000,
