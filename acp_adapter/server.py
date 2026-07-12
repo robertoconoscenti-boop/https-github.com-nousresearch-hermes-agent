@@ -530,13 +530,15 @@ class HermesACPAgent(acp.Agent):
 
     def on_connect(self, conn: acp.Client) -> None:
         """Store the client connection for sending session updates."""
-        self._conn = conn
-        logger.info("ACP client connected")
         if self._background_notification_task is not None:
             self._background_notification_task.cancel()
         self._background_notification_task = None
+        # Session ownership belongs to one transport connection. A replacement
+        # client must attach or load its own sessions before receiving events.
+        self._connected_session_ids.clear()
+        self._conn = conn
+        logger.info("ACP client connected")
         self._ensure_background_notification_task()
-
 
     def _ensure_background_notification_task(self) -> None:
         """Ensure async process notifications have a live dispatcher on this loop."""
@@ -568,7 +570,12 @@ class HermesACPAgent(acp.Agent):
             in self._connected_session_ids,
         )
         delivered = 0
-        for event, text in pending:
+
+        def requeue_from(start_index: int) -> None:
+            for queued_event, _ in pending[start_index:]:
+                process_registry.completion_queue.put(queued_event)
+
+        for index, (event, text) in enumerate(pending):
             session_id = str(event.get("session_key") or "")
             try:
                 event_type = str(event.get("type") or "completion")
@@ -602,13 +609,25 @@ class HermesACPAgent(acp.Agent):
                     process_meta["id"],
                     process_meta["status"],
                 )
+            except asyncio.CancelledError:
+                # A replacement connection cancels this task while a drained
+                # event may be in flight. Restore the undelivered suffix before
+                # propagating cancellation to the connection-bound loop.
+                requeue_from(index)
+                raise
             except Exception:
-                process_registry.completion_queue.put(event)
+                # Preserve this event and every not-yet-attempted owned event.
+                # The transport is no longer usable, so do not repeatedly drain
+                # and retry the same queue entries on this connection.
+                requeue_from(index)
+                if self._conn is conn:
+                    self._conn = None
                 logger.debug(
                     "Failed to deliver ACP background notification for %s",
                     session_id,
                     exc_info=True,
                 )
+                break
         return delivered
 
     async def _background_notification_loop(self, conn: acp.Client) -> None:
@@ -616,6 +635,8 @@ class HermesACPAgent(acp.Agent):
         try:
             while self._conn is conn:
                 await self._dispatch_background_notifications_once()
+                if self._conn is not conn:
+                    break
                 await asyncio.sleep(0.25)
         except asyncio.CancelledError:
             raise
