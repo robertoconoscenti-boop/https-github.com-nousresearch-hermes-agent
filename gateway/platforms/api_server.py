@@ -18,6 +18,7 @@ Exposes an HTTP server with endpoints:
 - GET  /v1/runs/{run_id}           — retrieve current run status
 - GET  /v1/runs/{run_id}/events    — SSE stream of structured lifecycle events
 - POST /v1/runs/{run_id}/approval — resolve a pending run approval
+- POST /v1/runs/{run_id}/steer     — inject guidance into a running agent
 - POST /v1/runs/{run_id}/stop       — interrupt a running agent
 - GET  /health                     — health check
 - GET  /health/detailed            — rich status for cross-container dashboard probing
@@ -1532,6 +1533,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_status": True,
                 "run_events_sse": True,
                 "run_stop": True,
+                "run_steer": True,
                 "run_approval_response": True,
                 "tool_progress_events": True,
                 "approval_events": True,
@@ -1559,6 +1561,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 "run_status": {"method": "GET", "path": "/v1/runs/{run_id}"},
                 "run_events": {"method": "GET", "path": "/v1/runs/{run_id}/events"},
                 "run_approval": {"method": "POST", "path": "/v1/runs/{run_id}/approval"},
+                "run_steer": {"method": "POST", "path": "/v1/runs/{run_id}/steer"},
                 "run_stop": {"method": "POST", "path": "/v1/runs/{run_id}/stop"},
                 "skills": {"method": "GET", "path": "/v1/skills"},
                 "toolsets": {"method": "GET", "path": "/v1/toolsets"},
@@ -4706,6 +4709,84 @@ class APIServerAdapter(BasePlatformAdapter):
             "resolved": resolved,
         })
 
+    async def _handle_steer_run(self, request: "web.Request") -> "web.Response":
+        """POST /v1/runs/{run_id}/steer — steer an active run after the next tool boundary."""
+        auth_err = self._check_auth(request)
+        if auth_err:
+            return auth_err
+
+        run_id = request.match_info["run_id"]
+        status = self._run_statuses.get(run_id)
+        if status is None:
+            return web.json_response(
+                {"run_id": run_id, "status": "run_not_found"},
+                status=404,
+            )
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response(_openai_error("Invalid JSON"), status=400)
+
+        text = str(body.get("text") or "").strip()
+        if not text:
+            return web.json_response(
+                {"run_id": run_id, "status": "empty_payload"},
+                status=400,
+            )
+
+        run_status = str(status.get("status") or "")
+        if run_status == "completed":
+            return web.json_response(
+                {"run_id": run_id, "status": "run_completed"},
+                status=409,
+            )
+        if run_status in {"failed", "cancelled"}:
+            return web.json_response(
+                {"run_id": run_id, "status": "run_not_active", "run_status": run_status},
+                status=409,
+            )
+
+        agent = self._active_run_agents.get(run_id)
+        if agent is None or not hasattr(agent, "steer"):
+            return web.json_response(
+                {"run_id": run_id, "status": "run_not_active", "run_status": run_status},
+                status=409,
+            )
+
+        try:
+            accepted = bool(agent.steer(text))
+        except Exception as exc:
+            logger.exception("[api_server] steer failed for run %s", run_id)
+            return web.json_response(
+                _openai_error(f"Steer failed: {_redact_api_error_text(exc)}", code="steer_failed"),
+                status=500,
+            )
+
+        if not accepted:
+            return web.json_response(
+                {"run_id": run_id, "status": "steer_rejected"},
+                status=409,
+            )
+
+        self._set_run_status(run_id, run_status or "running", last_event="run.steered")
+        q = self._run_streams.get(run_id)
+        if q is not None:
+            try:
+                q.put_nowait({
+                    "event": "run.steered",
+                    "run_id": run_id,
+                    "timestamp": time.time(),
+                })
+            except Exception:
+                pass
+
+        return web.json_response({
+            "object": "hermes.run.steer_response",
+            "run_id": run_id,
+            "status": "accepted",
+        })
+
     async def _handle_stop_run(self, request: "web.Request") -> "web.Response":
         """POST /v1/runs/{run_id}/stop — interrupt a running agent."""
         auth_err = self._check_auth(request)
@@ -4880,6 +4961,7 @@ class APIServerAdapter(BasePlatformAdapter):
             self._app.router.add_get("/v1/runs/{run_id}", self._handle_get_run)
             self._app.router.add_get("/v1/runs/{run_id}/events", self._handle_run_events)
             self._app.router.add_post("/v1/runs/{run_id}/approval", self._handle_run_approval)
+            self._app.router.add_post("/v1/runs/{run_id}/steer", self._handle_steer_run)
             self._app.router.add_post("/v1/runs/{run_id}/stop", self._handle_stop_run)
             # Store the adapter after native routes are registered. Local Hermes-Relay
             # bootstrap shims use this key as a feature-detection hook; registering
