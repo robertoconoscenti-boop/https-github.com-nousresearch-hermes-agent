@@ -13,6 +13,7 @@ extracted functions reach back through the ``run_agent`` module via
 from __future__ import annotations
 
 import concurrent.futures
+import copy
 import json
 import logging
 import os
@@ -128,6 +129,29 @@ def _flush_session_db_after_tool_progress(
         agent._flush_messages_to_session_db(messages)
     except Exception as exc:
         logger.warning("Incremental tool-call persistence failed after %s: %s", stage, exc)
+
+
+def _enforce_turn_budget_and_flush_if_changed(
+    agent,
+    messages: list,
+    tool_messages: list[dict],
+    *,
+    effective_task_id: str,
+    config: BudgetConfig,
+) -> None:
+    before_contents = [copy.deepcopy(msg.get("content")) for msg in tool_messages]
+    enforce_turn_budget(
+        tool_messages,
+        env=get_active_env(effective_task_id),
+        config=config,
+    )
+    after_contents = [msg.get("content") for msg in tool_messages]
+    if after_contents != before_contents:
+        _flush_session_db_after_tool_progress(
+            agent,
+            messages,
+            stage="turn budget enforcement",
+        )
 
 
 def _ra():
@@ -1008,7 +1032,13 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
     num_tools = len(parsed_calls)
     if num_tools > 0:
         turn_tool_msgs = messages[-num_tools:]
-        enforce_turn_budget(turn_tool_msgs, env=get_active_env(effective_task_id), config=_tool_budget)
+        _enforce_turn_budget_and_flush_if_changed(
+            agent,
+            messages,
+            turn_tool_msgs,
+            effective_task_id=effective_task_id,
+            config=_tool_budget,
+        )
 
     # ── /steer injection ──────────────────────────────────────────────
     # Append any pending user steer text to the last tool result so the
@@ -1717,7 +1747,13 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
     # ── Per-turn aggregate budget enforcement ─────────────────────────
     num_tools_seq = len(assistant_message.tool_calls)
     if num_tools_seq > 0:
-        enforce_turn_budget(messages[-num_tools_seq:], env=get_active_env(effective_task_id), config=_tool_budget)
+        _enforce_turn_budget_and_flush_if_changed(
+            agent,
+            messages,
+            messages[-num_tools_seq:],
+            effective_task_id=effective_task_id,
+            config=_tool_budget,
+        )
 
     # ── /steer injection ──────────────────────────────────────────────
     # See _execute_tool_calls_parallel for the rationale. Same hook,

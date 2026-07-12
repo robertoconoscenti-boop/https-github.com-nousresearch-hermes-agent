@@ -250,3 +250,74 @@ def test_execute_tool_calls_concurrent_flushes_each_tool_result_in_order():
     # production flush call breaks one of these assertions.
     assert flushed_tool_ids == ["c1", "c2"]
     assert flush_lengths == [1, 2]
+
+
+def test_execute_tool_calls_sequential_flushes_after_turn_budget_mutates_tool_results():
+    agent = _make_agent()
+    tool_calls = [
+        _mock_tool_call(name="web_search", call_id="c1"),
+        _mock_tool_call(name="web_search", call_id="c2"),
+    ]
+    messages: list = []
+    assistant_message = SimpleNamespace(content="", tool_calls=tool_calls)
+
+    flush_snapshots: list[list] = []
+
+    def _record_flush(flush_messages, conversation_history=None):
+        flush_snapshots.append(copy.deepcopy(flush_messages))
+
+    def _fake_budget(tool_messages, **kwargs):
+        tool_messages[0]["content"] = "<persisted-output>\ntrimmed c1\n</persisted-output>"
+        return tool_messages
+
+    agent._flush_messages_to_session_db = MagicMock(side_effect=_record_flush)
+
+    with (
+        patch("run_agent.handle_function_call", return_value="raw-result"),
+        patch(
+            "agent.tool_executor.maybe_persist_tool_result",
+            side_effect=lambda **kwargs: kwargs["content"],
+        ),
+        patch("agent.tool_executor.enforce_turn_budget", side_effect=_fake_budget),
+    ):
+        agent._execute_tool_calls_sequential(assistant_message, messages, "task-1")
+
+    assert messages[0]["content"].startswith("<persisted-output>")
+    assert flush_snapshots[-1][0]["content"].startswith("<persisted-output>")
+
+
+def test_execute_tool_calls_concurrent_flushes_after_turn_budget_mutates_tool_results():
+    agent = _make_agent()
+    tool_calls = [
+        _mock_tool_call(name="web_search", call_id="c1"),
+        _mock_tool_call(name="web_search", call_id="c2"),
+    ]
+    messages: list = []
+    assistant_message = SimpleNamespace(content="", tool_calls=tool_calls)
+
+    flush_snapshots: list[list] = []
+
+    def _record_flush(flush_messages, conversation_history=None):
+        flush_snapshots.append(copy.deepcopy(flush_messages))
+
+    def _fake_budget(tool_messages, **kwargs):
+        tool_messages[1]["content"] = "<persisted-output>\ntrimmed c2\n</persisted-output>"
+        return tool_messages
+
+    def _fake_invoke(function_name, function_args, effective_task_id, tool_call_id, **kwargs):
+        return f"raw-result-{tool_call_id}"
+
+    agent._flush_messages_to_session_db = MagicMock(side_effect=_record_flush)
+
+    with (
+        patch.object(agent, "_invoke_tool", side_effect=_fake_invoke),
+        patch(
+            "agent.tool_executor.maybe_persist_tool_result",
+            side_effect=lambda **kwargs: kwargs["content"],
+        ),
+        patch("agent.tool_executor.enforce_turn_budget", side_effect=_fake_budget),
+    ):
+        agent._execute_tool_calls_concurrent(assistant_message, messages, "task-1")
+
+    assert messages[1]["content"].startswith("<persisted-output>")
+    assert flush_snapshots[-1][1]["content"].startswith("<persisted-output>")
