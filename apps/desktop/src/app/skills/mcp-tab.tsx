@@ -455,16 +455,32 @@ export function McpTab({ gateway }: { gateway: HermesGateway | null }) {
     }
   }
 
-  // Seed the editor draft from config exactly once, the first time it lands.
-  // Background refetches thereafter update the list but must not clobber an
-  // in-progress edit — the draft is the user's until they save or reset.
+  // Seed from config on first load, then keep a clean editor synchronized with
+  // external mutations such as the menu-bar companion. A dirty draft remains
+  // the user's until they save or reset.
   const draftSeeded = useRef(false)
 
   useEffect(() => {
-    if (config && !draftSeeded.current) {
-      draftSeeded.current = true
-      resetDraft(getServers(config))
+    if (!config) {
+      return
     }
+
+    const nextServers = getServers(config)
+    const nextDraft = wrapDoc(nextServers)
+
+    if (!draftSeeded.current) {
+      draftSeeded.current = true
+      resetDraft(nextServers)
+
+      return
+    }
+
+    if (!dirty && draft !== nextDraft) {
+      resetDraft(nextServers)
+    }
+    // Config identity changes on a backend refresh or companion write. The
+    // current dirty/draft values are intentionally sampled at that moment.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config])
 
   // Bumped on every profile switch. Async probe/auth completions capture the
