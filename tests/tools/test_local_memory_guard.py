@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import shlex
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
@@ -200,7 +201,7 @@ def test_memory_guard_builds_transient_unit_without_secret_argv_leak(monkeypatch
     script_text = script_path.read_text()
     assert "source " in script_text
     assert "builtin cd -- '/work dir'" in script_text
-    assert "exec " in script_text
+    assert " -lic " in script_text
 
 
 def test_memory_guard_executes_user_shell_in_background_wrapper(monkeypatch, tmp_path):
@@ -221,7 +222,41 @@ def test_memory_guard_executes_user_shell_in_background_wrapper(monkeypatch, tmp
     assert unit.startswith("hermes-terminal-")
     assert guard_files is not None
     script_text = Path(guard_files[0]).read_text()
-    assert f"exec {shlex.quote(user_shell)} -lic" in script_text
+    assert f"{shlex.quote(user_shell)} -lic" in script_text
+
+
+def test_memory_guard_wrapper_cleanup_temp_files_after_success(monkeypatch, tmp_path):
+    monkeypatch.setenv("TERMINAL_LOCAL_MEMORY_MAX_MB", "256")
+    monkeypatch.setattr(local_env, "_systemd_run_available", lambda: True)
+    monkeypatch.setattr(local_env, "_find_bash", lambda: "/bin/bash")
+    monkeypatch.setattr(local_env.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    argv, _env, _cwd, _unit, guard_files = local_env._maybe_wrap_with_systemd_memory_guard(
+        cmd_string="printf 'memguard-ok\\n'",
+        login=False,
+        run_env={"MEM_GUARD_VALUE": "visible"},
+        cwd="/tmp",
+    )
+
+    assert argv is not None
+    assert guard_files is not None
+    script_path = Path(guard_files[0])
+    env_path = Path(guard_files[1])
+    assert script_path.exists()
+    assert env_path.exists()
+
+    result = subprocess.run(
+        [str(script_path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "memguard-ok" in result.stdout
+    assert not script_path.exists()
+    assert not env_path.exists()
 
 
 def test_memory_guard_runs_non_login_shell_with_c(monkeypatch, tmp_path):
@@ -242,7 +277,7 @@ def test_memory_guard_runs_non_login_shell_with_c(monkeypatch, tmp_path):
     assert guard_files is not None
     script_path = Path(guard_files[0])
     assert argv[-1] == str(script_path)
-    assert f"exec {shlex.quote(user_shell)} -c" in script_path.read_text()
+    assert f"{shlex.quote(user_shell)} -c" in script_path.read_text()
     assert f"exec {shlex.quote(user_shell)} -lc" not in script_path.read_text()
 
 

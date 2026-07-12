@@ -671,7 +671,7 @@ def _maybe_wrap_with_systemd_memory_guard(
             script_file.write(f"trap 'rm -f {quoted_script} {quoted_env}' EXIT\n")
             script_file.write(f"source {quoted_env} >/dev/null 2>&1 || true\n")
             script_file.write(f"builtin cd -- {quoted_cwd} || exit 126\n")
-            script_file.write(f"exec {quoted_shell} {quoted_shell_args} {shlex.quote(cmd_string)}\n")
+            script_file.write(f"{quoted_shell} {quoted_shell_args} {shlex.quote(cmd_string)}\n")
         os.chmod(script_path, 0o700)
     except Exception:
         for fd in (script_fd, env_fd):
