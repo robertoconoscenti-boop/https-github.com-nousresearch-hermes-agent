@@ -699,6 +699,48 @@ class TestSpawnEnvSanitization:
         assert f"{_HERMES_PROVIDER_ENV_FORCE_PREFIX}TELEGRAM_BOT_TOKEN" not in env
         assert env["PYTHONUNBUFFERED"] == "1"
 
+    def test_spawn_local_falls_back_to_unguarded_when_memguard_launch_fails(self, registry, tmp_path):
+        wrapper_script = tmp_path / "hermes-memguard-guard.sh"
+        wrapper_env = tmp_path / "hermes-memguard-env-guard.sh"
+        wrapper_script.write_text("script")
+        wrapper_env.write_text("env")
+
+        popen_calls = []
+
+        def fake_popen(*args, **kwargs):
+            popen_calls.append(list(args[0]))
+            if len(popen_calls) == 1:
+                raise RuntimeError("systemd-run failed")
+            proc = MagicMock()
+            proc.pid = 7777
+            proc.stdout = iter([])
+            proc.stdin = MagicMock()
+            proc.poll.return_value = None
+            return proc
+
+        fake_thread = MagicMock()
+        with patch("tools.process_registry._find_shell", return_value="/tmp/user-shell"), \
+            patch(
+                "tools.process_registry._maybe_wrap_with_systemd_memory_guard",
+                return_value=([
+                    "systemd-run",
+                    "--user",
+                    "/bin/true",
+                ], {"X": "1"}, "/", "hermes-terminal-memguard.service", (str(wrapper_script), str(wrapper_env))),
+            ), \
+            patch("subprocess.Popen", side_effect=fake_popen), \
+            patch("threading.Thread", return_value=fake_thread), \
+            patch.object(registry, "_write_checkpoint"):
+            session = registry.spawn_local("echo hello", cwd="/tmp")
+
+        assert len(popen_calls) == 2
+        assert popen_calls[0][0] == "systemd-run"
+        assert popen_calls[1][0] == "/tmp/user-shell"
+        assert session.systemd_unit == ""
+        assert not wrapper_script.exists()
+        assert not wrapper_env.exists()
+        fake_thread.start.assert_called_once()
+
     def test_spawn_via_env_uses_backend_temp_dir_for_artifacts(self, registry):
         class FakeEnv:
             def __init__(self):
