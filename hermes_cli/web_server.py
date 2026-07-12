@@ -5123,7 +5123,7 @@ def get_model_options(
     profile: Optional[str] = None,
     refresh: bool = False,
     include_unconfigured: bool = False,
-    explicit_only: bool = False,
+    explicit_only: Optional[bool] = None,
 ):
     """Return authenticated providers + their curated model lists.
 
@@ -5144,13 +5144,18 @@ def get_model_options(
         from hermes_cli.inventory import build_models_payload, load_picker_context
 
         # Most desktop surfaces should only list providers the user has already
-        # configured. Onboarding opts into the full provider universe via
+        # configured. Onboarding/setup opts into the full provider universe via
         # include_unconfigured=1 so it can still render setup affordances for
-        # providers that are not yet authenticated.
+        # providers that are not yet authenticated. Older clients did not send
+        # explicit_only, so default it from include_unconfigured server-side:
+        # normal chat pickers stay narrow, setup screens stay broad.
+        effective_explicit_only = (
+            bool(explicit_only) if explicit_only is not None else not bool(include_unconfigured)
+        )
         with _profile_scope(profile):
             return build_models_payload(
                 load_picker_context(),
-                explicit_only=bool(explicit_only),
+                explicit_only=effective_explicit_only,
                 include_unconfigured=bool(include_unconfigured),
                 picker_hints=True,
                 canonical_order=True,

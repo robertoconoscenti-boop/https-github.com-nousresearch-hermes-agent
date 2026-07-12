@@ -335,7 +335,7 @@ class TestProfileScopedModel:
 
         resp = client.get("/api/model/options")
         assert resp.status_code == 200
-        assert calls[-1]["explicit_only"] is False
+        assert calls[-1]["explicit_only"] is True
         assert calls[-1]["include_unconfigured"] is False
 
         resp = client.get("/api/model/options", params={"explicit_only": "1"})
@@ -345,6 +345,7 @@ class TestProfileScopedModel:
         resp = client.get("/api/model/options", params={"include_unconfigured": "1"})
         assert resp.status_code == 200
         assert calls[-1]["include_unconfigured"] is True
+        assert calls[-1]["explicit_only"] is False
 
     def test_model_info_unknown_profile_404(self, client, isolated_profiles):
         """Regression: the broad except used to convert the 404 into a 200

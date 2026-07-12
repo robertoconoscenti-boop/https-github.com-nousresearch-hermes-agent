@@ -1499,7 +1499,7 @@ def list_authenticated_providers(
         fetch_models_dev,
         get_provider_info as _mdev_pinfo,
     )
-    from hermes_cli.auth import PROVIDER_REGISTRY
+    from hermes_cli.auth import PROVIDER_REGISTRY, is_source_suppressed
     from hermes_cli.models import (
         OPENROUTER_MODELS, _PROVIDER_MODELS,
         _MODELS_DEV_PREFERRED, _merge_with_models_dev, cached_provider_model_ids,
@@ -1536,6 +1536,35 @@ def list_authenticated_providers(
 
     def _norm_url(url: str) -> str:
         return str(url or "").strip().rstrip("/").lower()
+
+    def _source_allowed(provider_id: str, source: str) -> bool:
+        """Return False when the user explicitly suppressed this credential source."""
+        provider = str(provider_id or "").strip().lower()
+        src = str(source or "").strip()
+        if not provider or not src:
+            return True
+        try:
+            return not bool(is_source_suppressed(provider, src))
+        except Exception:
+            return True
+
+    def _pool_has_allowed_entry(store: dict, provider_id: str) -> bool:
+        """Check credential_pool while honoring suppressed_sources markers."""
+        pool = (store or {}).get("credential_pool", {})
+        entries = pool.get(provider_id)
+        if not entries:
+            return False
+        if isinstance(entries, dict):
+            entries = [entries]
+        if not isinstance(entries, list):
+            return True
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return True
+            source = str(entry.get("source") or "").strip()
+            if not source or _source_allowed(provider_id, source):
+                return True
+        return False
 
     def _record_builtin_endpoint(slug: str) -> None:
         """Record the effective base URL for a built-in provider row.
@@ -1685,13 +1714,16 @@ def list_authenticated_providers(
             if not isinstance(env_vars, list):
                 continue
 
-        # Check if any env var is set
-        has_creds = any(os.environ.get(ev) for ev in env_vars)
+        # Check if any env var is set and not explicitly suppressed.
+        has_creds = any(
+            os.environ.get(ev) and _source_allowed(hermes_id, f"env:{ev}")
+            for ev in env_vars
+        )
         if not has_creds:
             try:
                 from hermes_cli.auth import _load_auth_store
                 store = _load_auth_store()
-                if store and store.get("credential_pool", {}).get(hermes_id):
+                if store and _pool_has_allowed_entry(store, hermes_id):
                     has_creds = True
             except Exception:
                 pass
@@ -1753,13 +1785,19 @@ def list_authenticated_providers(
         if overlay.auth_type == "aws_sdk":
             has_creds = _has_aws_sdk_creds_for_listing(hermes_slug)
         elif overlay.extra_env_vars:
-            has_creds = any(os.environ.get(ev) for ev in overlay.extra_env_vars)
+            has_creds = any(
+                os.environ.get(ev) and _source_allowed(hermes_slug, f"env:{ev}")
+                for ev in overlay.extra_env_vars
+            )
         # Also check api_key_env_vars from PROVIDER_REGISTRY for api_key auth_type
         if not has_creds and overlay.auth_type == "api_key":
             for _key in (pid, hermes_slug):
                 pcfg = _auth_registry.get(_key)
                 if pcfg and pcfg.api_key_env_vars:
-                    if any(os.environ.get(ev) for ev in pcfg.api_key_env_vars):
+                    if any(
+                        os.environ.get(ev) and _source_allowed(hermes_slug, f"env:{ev}")
+                        for ev in pcfg.api_key_env_vars
+                    ):
                         has_creds = True
                         break
         # Check auth store and credential pool for non-env-var credentials.
@@ -1772,7 +1810,10 @@ def list_authenticated_providers(
                 store = _load_auth_store()
                 providers_store = store.get("providers", {})
                 if store and (pid in providers_store or hermes_slug in providers_store):
-                    has_creds = True
+                    if hermes_slug == "anthropic" and not _source_allowed("anthropic", "hermes_pkce"):
+                        has_creds = False
+                    else:
+                        has_creds = True
             except Exception as exc:
                 logger.debug("Auth store check failed for %s: %s", pid, exc)
         # Fallback: check the credential pool with full auto-seeding.
@@ -1802,8 +1843,15 @@ def list_authenticated_providers(
                 )
                 hermes_creds = read_hermes_oauth_credentials()
                 cc_creds = read_claude_code_credentials()
-                if (hermes_creds and hermes_creds.get("accessToken")) or \
-                   (cc_creds and cc_creds.get("accessToken")):
+                if (
+                    hermes_creds
+                    and hermes_creds.get("accessToken")
+                    and _source_allowed("anthropic", "hermes_pkce")
+                ) or (
+                    cc_creds
+                    and cc_creds.get("accessToken")
+                    and _source_allowed("anthropic", "claude_code")
+                ):
                     has_creds = True
             except Exception as exc:
                 logger.debug("Anthropic external creds check failed: %s", exc)

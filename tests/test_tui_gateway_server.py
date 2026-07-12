@@ -6038,7 +6038,10 @@ def test_model_options_does_not_overwrite_curated_models(monkeypatch):
         # overwriting curated with live — that's the regression we're
         # guarding against.
         with patch("hermes_cli.models.provider_model_ids") as live_fetch:
-            resp = server._methods["model.options"](99, {"session_id": ""})
+            resp = server._methods["model.options"](
+                99,
+                {"session_id": "", "include_unconfigured": True},
+            )
 
     assert "result" in resp, resp
     providers = resp["result"]["providers"]
@@ -6103,7 +6106,7 @@ def test_model_options_hides_unconfigured_providers_by_default(monkeypatch):
 
     resp = server._methods["model.options"](99, {"session_id": ""})
     assert "result" in resp, resp
-    assert calls[-1]["explicit_only"] is False
+    assert calls[-1]["explicit_only"] is True
     assert calls[-1]["include_unconfigured"] is False
 
     resp = server._methods["model.options"](
@@ -6119,6 +6122,7 @@ def test_model_options_hides_unconfigured_providers_by_default(monkeypatch):
     )
     assert "result" in resp, resp
     assert calls[-1]["include_unconfigured"] is True
+    assert calls[-1]["explicit_only"] is False
 
 
 # ---------------------------------------------------------------------------

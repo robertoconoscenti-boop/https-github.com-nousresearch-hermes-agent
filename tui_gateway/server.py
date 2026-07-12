@@ -12804,10 +12804,17 @@ def _(rid, params: dict) -> dict:
         # Curated model lists are preserved — list_authenticated_providers
         # populates `models` from the curated catalog, not provider_model_ids
         # (which would pull non-agentic models like TTS/embeddings/etc.).
+        include_unconfigured = bool(params.get("include_unconfigured"))
+        explicit_only_param = params.get("explicit_only")
+        effective_explicit_only = (
+            bool(explicit_only_param)
+            if explicit_only_param is not None
+            else not include_unconfigured
+        )
         payload = build_models_payload(
             ctx,
-            explicit_only=bool(params.get("explicit_only")),
-            include_unconfigured=bool(params.get("include_unconfigured")),
+            explicit_only=effective_explicit_only,
+            include_unconfigured=include_unconfigured,
             picker_hints=True,
             canonical_order=True,
             pricing=True,
