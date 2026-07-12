@@ -1,5 +1,5 @@
 import type * as React from 'react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import { ZoomableImage } from '@/components/chat/zoomable-image'
@@ -18,14 +18,16 @@ import {
 import { RowButton } from '@/components/ui/row-button'
 import { Tip } from '@/components/ui/tooltip'
 import { getSessionMessages, listAllProfileSessions } from '@/hermes'
+import { useIsMobile } from '@/hooks/use-mobile'
 import { type Translations, useI18n } from '@/i18n'
 import { ExternalLink, ExternalLinkIcon, hostPathLabel, urlSlugTitleLabel, useLinkTitle } from '@/lib/external-link'
-import { FileImage, FileText, FolderOpen, Link2, Loader2, RefreshCw } from '@/lib/icons'
+import { AlertTriangle, Eye, FileImage, FolderOpen, Loader2, RefreshCw } from '@/lib/icons'
 import { downloadGatewayMediaFile, isRemoteGateway } from '@/lib/media'
 import { normalize } from '@/lib/text'
 import { fmtDayTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { notifyError } from '@/store/notifications'
+import { ensureGatewayProfile } from '@/store/profile'
 
 import { useRefreshHotkey } from '../hooks/use-refresh-hotkey'
 import { useRouteEnumParam } from '../hooks/use-route-enum-param'
@@ -33,6 +35,7 @@ import { PageSearchShell } from '../page-search-shell'
 import { sessionRoute } from '../routes'
 import type { SetStatusbarItemGroup } from '../shell/statusbar-controls'
 
+import { ArtifactPreviewThumbnail } from './artifact-preview'
 import {
   ARTIFACT_FILTERS,
   type ArtifactFilter,
@@ -41,8 +44,20 @@ import {
   collectArtifactsForSession
 } from './artifact-utils'
 
+const SESSION_BATCH_SIZE = 30
+
 function formatArtifactTime(timestamp: number): string {
   return fmtDayTime.format(new Date(timestamp))
+}
+
+function artifactDisplayValue(value: string): string {
+  if (!/^data:image\//i.test(value)) {
+    return value
+  }
+
+  const mime = /^data:([^;,]+)/i.exec(value)?.[1] || 'image'
+
+  return `data:${mime};…`
 }
 
 function pageRangeLabel(total: number, page: number, pageSize: number, a: Translations['artifacts']): string {
@@ -83,8 +98,8 @@ function paginationItems(page: number, pageCount: number): Array<number | 'ellip
 }
 
 type CellCtx = {
-  onOpen: (href: string) => void | Promise<void>
-  onOpenChat: (sessionId: string) => void
+  onOpen: (artifact: ArtifactRecord) => void | Promise<void>
+  onOpenChat: (artifact: ArtifactRecord) => void | Promise<void>
 }
 
 interface ArtifactColumn {
@@ -106,8 +121,21 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   const { t } = useI18n()
   const a = t.artifacts
   const navigate = useNavigate()
+  const isMobile = useIsMobile()
   const [artifacts, setArtifacts] = useState<ArtifactRecord[] | null>(null)
   const [query, setQuery] = useState('')
+  const [fatalLoadError, setFatalLoadError] = useState(false)
+
+  const [partialLoad, setPartialLoad] = useState<{
+    failedChats: number
+    failedProfiles: number
+    totalChats: number
+  } | null>(null)
+
+  const [sessionLimit, setSessionLimit] = useState(SESSION_BATCH_SIZE)
+  const [sessionScope, setSessionScope] = useState<{ loaded: number; scanned: number; total: number } | null>(null)
+  const hasLoadedOnceRef = useRef(false)
+  const refreshGenerationRef = useRef(0)
 
   const [kindFilter, setKindFilter] = useRouteEnumParam('tab', ARTIFACT_FILTERS, 'all')
 
@@ -118,12 +146,28 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   const [refreshing, setRefreshing] = useState(false)
 
   const refreshArtifacts = useCallback(async () => {
+    const generation = ++refreshGenerationRef.current
+
     setRefreshing(true)
+    setFatalLoadError(false)
+    setPartialLoad(null)
 
     try {
-      const sessions = (await listAllProfileSessions(30, 1)).sessions
+      const sessionPage = await listAllProfileSessions(sessionLimit, 1)
+      const sessions = sessionPage.sessions
       const results = await Promise.allSettled(sessions.map(session => getSessionMessages(session.id, session.profile)))
       const nextArtifacts: ArtifactRecord[] = []
+      const failedChats = results.filter(result => result.status === 'rejected').length
+      const fulfilledChats = results.length - failedChats
+      const failedProfiles = sessionPage.errors?.length ?? 0
+
+      if (generation !== refreshGenerationRef.current) {
+        return
+      }
+
+      if ((sessions.length > 0 || failedProfiles > 0) && fulfilledChats === 0) {
+        throw new Error('No artifact sources could be read')
+      }
 
       results.forEach((result, index) => {
         if (result.status !== 'fulfilled') {
@@ -135,13 +179,32 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
       })
 
       setArtifacts(nextArtifacts.sort((left, right) => right.timestamp - left.timestamp))
+      setPartialLoad(
+        failedChats > 0 || failedProfiles > 0 ? { failedChats, failedProfiles, totalChats: sessions.length } : null
+      )
+      setSessionScope({
+        loaded: fulfilledChats,
+        scanned: sessions.length,
+        total: Math.max(sessionPage.total ?? sessions.length, sessions.length)
+      })
+      hasLoadedOnceRef.current = true
     } catch (err) {
+      if (generation !== refreshGenerationRef.current) {
+        return
+      }
+
       notifyError(err, a.failedLoad)
-      setArtifacts([])
+
+      if (!hasLoadedOnceRef.current) {
+        setFatalLoadError(true)
+        setArtifacts([])
+      }
     } finally {
-      setRefreshing(false)
+      if (generation === refreshGenerationRef.current) {
+        setRefreshing(false)
+      }
     }
-  }, [a])
+  }, [a, sessionLimit])
 
   useRefreshHotkey(refreshArtifacts)
 
@@ -172,7 +235,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
 
       return (
         artifact.label.toLowerCase().includes(q) ||
-        artifact.value.toLowerCase().includes(q) ||
+        (!/^data:image\//i.test(artifact.value) && artifact.value.toLowerCase().includes(q)) ||
         artifact.sessionTitle.toLowerCase().includes(q)
       )
     })
@@ -236,22 +299,29 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
   }, [artifacts])
 
   const openArtifact = useCallback(
-    async (href: string) => {
+    async (artifact: ArtifactRecord) => {
       try {
-        // A gateway-local file resolves to file:// in remote mode (the file
-        // lives on the gateway, not this disk). Opening that locally fails —
-        // and an OAuth remote connection has no query token to build a download
-        // URL. Fetch the bytes over the authenticated fs bridge instead.
-        if (isRemoteGateway() && /^file:/i.test(href)) {
-          await downloadGatewayMediaFile(href)
-
+        if (!artifact.href) {
           return
         }
 
+        // Gateway-local files must stay on the authenticated filesystem bridge.
+        // Never externalize mediaExternalUrl() download URLs because token-auth
+        // connections encode their bearer credential in the query string.
+        if (artifact.kind !== 'link' && !/^https?:/i.test(artifact.value)) {
+          await ensureGatewayProfile(artifact.profile)
+
+          if (isRemoteGateway()) {
+            await downloadGatewayMediaFile(artifact.value, artifact.profile)
+
+            return
+          }
+        }
+
         if (window.hermesDesktop?.openExternal) {
-          await window.hermesDesktop.openExternal(href)
+          await window.hermesDesktop.openExternal(artifact.href)
         } else {
-          window.open(href, '_blank', 'noopener,noreferrer')
+          window.open(artifact.href, '_blank', 'noopener,noreferrer')
         }
       } catch (err) {
         notifyError(err, a.openFailed)
@@ -270,15 +340,31 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
     })
   }, [])
 
+  const openSourceChat = useCallback(
+    async (artifact: ArtifactRecord) => {
+      try {
+        await ensureGatewayProfile(artifact.profile)
+        navigate(sessionRoute(artifact.sessionId))
+      } catch (err) {
+        notifyError(err, a.openChatFailed)
+      }
+    },
+    [a.openChatFailed, navigate]
+  )
+
   const cellCtx: CellCtx = {
     onOpen: openArtifact,
-    onOpenChat: sessionId => navigate(sessionRoute(sessionId))
+    onOpenChat: openSourceChat
   }
 
   return (
     <PageSearchShell
       {...props}
       activeTab={kindFilter}
+      className={cn(
+        props.className,
+        'max-md:[&_[data-slot=dropdown-menu-trigger]]:min-h-11 max-md:[&_input]:min-h-11 pointer-coarse:[&_button]:min-h-11 pointer-coarse:[&_button]:min-w-11 pointer-coarse:[&_input]:min-h-11'
+      )}
       onSearchChange={setQuery}
       onTabChange={id => setKindFilter(id as typeof kindFilter)}
       searchHidden={counts.all === 0}
@@ -288,7 +374,7 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
         <Tip label={refreshing ? a.refreshing : a.refresh}>
           <Button
             aria-label={refreshing ? a.refreshing : a.refresh}
-            className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground"
+            className="text-(--ui-text-tertiary) hover:bg-(--chrome-action-hover) hover:text-foreground max-md:min-h-11 max-md:min-w-11"
             disabled={refreshing}
             onClick={() => void refreshArtifacts()}
             size="icon-titlebar"
@@ -308,60 +394,136 @@ export function ArtifactsView({ setStatusbarItemGroup: _setStatusbarItemGroup, .
     >
       {!artifacts ? (
         <PageLoader label={a.indexing} />
-      ) : visibleArtifacts.length === 0 ? (
-        <div className="grid h-full place-items-center px-6 text-center">
-          <div>
-            <div className="text-sm font-medium">{a.noArtifactsTitle}</div>
-            <div className="mt-1 text-xs text-muted-foreground">{a.noArtifactsDesc}</div>
+      ) : fatalLoadError ? (
+        <div className="grid h-full place-items-center px-6 text-center" role="alert">
+          <div className="max-w-sm">
+            <AlertTriangle aria-hidden="true" className="mx-auto mb-2 size-5 text-amber-500" />
+            <div className="text-sm font-medium">{a.failedLoadTitle}</div>
+            <div className="mt-1 text-xs text-muted-foreground">{a.failedLoadDesc}</div>
+            <Button
+              className="mt-3 max-md:min-h-11"
+              onClick={() => void refreshArtifacts()}
+              size="sm"
+              type="button"
+              variant="outline"
+            >
+              {a.tryAgain}
+            </Button>
           </div>
         </div>
       ) : (
-        <div className="h-full overflow-y-auto [scrollbar-gutter:stable]">
-          <div className="flex flex-col gap-3 px-3 pb-2">
-            {visibleImageArtifacts.length > 0 && (
-              <section className="flex flex-col">
-                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3">
-                  <ArtifactsPagination
-                    className="ml-auto justify-end px-0"
-                    itemLabel={a.itemsImage}
-                    onPageChange={setImagePage}
-                    page={currentImagePage}
-                    pageSize={24}
-                    total={visibleImageArtifacts.length}
-                  />
+        <div className="flex h-full min-h-0 flex-col">
+          {partialLoad && (
+            <div
+              className="mx-3 mb-2 flex shrink-0 items-start gap-2 rounded-md border border-amber-500/25 bg-amber-500/8 px-3 py-2"
+              role="alert"
+            >
+              <AlertTriangle aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-amber-500" />
+              <div className="min-w-0 flex-1">
+                <div className="text-xs font-medium">{a.partialLoadTitle}</div>
+                <div className="mt-0.5 text-[0.6875rem] text-muted-foreground">
+                  {partialLoad.failedChats > 0 && a.partialLoadDesc(partialLoad.failedChats, partialLoad.totalChats)}
+                  {partialLoad.failedChats > 0 && partialLoad.failedProfiles > 0 && ' '}
+                  {partialLoad.failedProfiles > 0 && a.profileLoadErrors(partialLoad.failedProfiles)}
                 </div>
-                <div className="grid grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] items-start gap-2 pt-1.5">
-                  {pagedImageArtifacts.map(artifact => (
-                    <ArtifactImageCard
-                      artifact={artifact}
-                      failedImage={failedImageIds.has(artifact.id)}
-                      key={artifact.id}
-                      onImageError={markImageFailed}
-                      onOpenChat={sessionId => navigate(sessionRoute(sessionId))}
-                    />
-                  ))}
-                </div>
-              </section>
-            )}
+              </div>
+              <Button
+                className="max-md:min-h-11"
+                onClick={() => void refreshArtifacts()}
+                size="xs"
+                type="button"
+                variant="textStrong"
+              >
+                {a.tryAgain}
+              </Button>
+            </div>
+          )}
+          {sessionScope && sessionScope.loaded < sessionScope.total && (
+            <div className="mx-3 mb-2 flex shrink-0 items-center justify-between gap-3 px-1 text-[0.6875rem] text-muted-foreground">
+              <span>{a.scopeSummary(sessionScope.loaded, sessionScope.total)}</span>
+              {sessionScope.scanned < sessionScope.total && (
+                <Button
+                  aria-label={a.loadMoreChats(Math.min(SESSION_BATCH_SIZE, sessionScope.total - sessionScope.scanned))}
+                  className="max-md:min-h-11"
+                  disabled={refreshing}
+                  onClick={() =>
+                    setSessionLimit(current =>
+                      Math.min(
+                        sessionScope.total,
+                        current + Math.min(SESSION_BATCH_SIZE, sessionScope.total - sessionScope.scanned)
+                      )
+                    )
+                  }
+                  size="xs"
+                  type="button"
+                  variant="textStrong"
+                >
+                  {a.loadMoreChats(Math.min(SESSION_BATCH_SIZE, sessionScope.total - sessionScope.scanned))}
+                </Button>
+              )}
+            </div>
+          )}
+          {visibleArtifacts.length === 0 ? (
+            <div className="grid min-h-0 flex-1 place-items-center px-6 text-center">
+              <div>
+                <div className="text-sm font-medium">{a.noArtifactsTitle}</div>
+                <div className="mt-1 text-xs text-muted-foreground">{a.noArtifactsDesc}</div>
+              </div>
+            </div>
+          ) : (
+            <div className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+              <div className="flex flex-col gap-3 px-3 pb-2">
+                {visibleImageArtifacts.length > 0 && (
+                  <section className="flex flex-col">
+                    <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3 max-md:h-11 pointer-coarse:h-11">
+                      <ArtifactsPagination
+                        className="ml-auto justify-end px-0"
+                        itemLabel={a.itemsImage}
+                        onPageChange={setImagePage}
+                        page={currentImagePage}
+                        pageSize={24}
+                        total={visibleImageArtifacts.length}
+                      />
+                    </div>
+                    <div className="grid grid-cols-[repeat(auto-fill,minmax(11rem,1fr))] items-start gap-2 pt-1.5">
+                      {pagedImageArtifacts.map(artifact => (
+                        <ArtifactImageCard
+                          artifact={artifact}
+                          failedImage={failedImageIds.has(artifact.id)}
+                          key={artifact.id}
+                          onImageError={markImageFailed}
+                          onOpen={openArtifact}
+                          onOpenChat={openSourceChat}
+                        />
+                      ))}
+                    </div>
+                  </section>
+                )}
 
-            {visibleFileArtifacts.length > 0 && (
-              <section className="flex flex-col">
-                <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3">
-                  <ArtifactsPagination
-                    className="ml-auto justify-end px-0"
-                    itemLabel={itemsLabel(kindFilter, a)}
-                    onPageChange={setFilePage}
-                    page={currentFilePage}
-                    pageSize={100}
-                    total={visibleFileArtifacts.length}
-                  />
-                </div>
-                <div className="overflow-x-auto rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
-                  <ArtifactTable artifacts={pagedFileArtifacts} ctx={cellCtx} filter={kindFilter} />
-                </div>
-              </section>
-            )}
-          </div>
+                {visibleFileArtifacts.length > 0 && (
+                  <section className="flex flex-col">
+                    <div className="sticky top-0 z-10 -mx-3 flex h-7 items-center gap-3 overflow-x-auto bg-background px-3 max-md:h-11 pointer-coarse:h-11">
+                      <ArtifactsPagination
+                        className="ml-auto justify-end px-0"
+                        itemLabel={itemsLabel(kindFilter, a)}
+                        onPageChange={setFilePage}
+                        page={currentFilePage}
+                        pageSize={100}
+                        total={visibleFileArtifacts.length}
+                      />
+                    </div>
+                    {isMobile ? (
+                      <ArtifactMobileList artifacts={pagedFileArtifacts} ctx={cellCtx} />
+                    ) : (
+                      <div className="overflow-x-auto rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
+                        <ArtifactTable artifacts={pagedFileArtifacts} ctx={cellCtx} filter={kindFilter} />
+                      </div>
+                    )}
+                  </section>
+                )}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </PageSearchShell>
@@ -383,15 +545,19 @@ function ArtifactsPagination({ className, itemLabel, onPageChange, page, pageSiz
   const pageCount = Math.max(1, Math.ceil(total / pageSize))
 
   return (
-    <div className={cn('flex h-6 items-center justify-between gap-2 px-1', className)}>
+    <div className={cn('flex h-6 items-center justify-between gap-2 px-1 max-md:h-11 pointer-coarse:h-11', className)}>
       <div className="shrink-0 text-[0.62rem] text-muted-foreground">
         {pageRangeLabel(total, page, pageSize, a)} {itemLabel}
       </div>
       {pageCount > 1 && (
         <Pagination className="mx-0 w-auto min-w-0 justify-end">
-          <PaginationContent className="gap-0.5">
+          <PaginationContent className="gap-0.5 max-md:h-11 pointer-coarse:h-11">
             <PaginationItem>
-              <PaginationPrevious disabled={page <= 1} onClick={() => onPageChange(Math.max(1, page - 1))} />
+              <PaginationPrevious
+                className="max-md:min-h-11 max-md:min-w-11"
+                disabled={page <= 1}
+                onClick={() => onPageChange(Math.max(1, page - 1))}
+              />
             </PaginationItem>
             {paginationItems(page, pageCount).map((item, index) => (
               <PaginationItem key={`${item}-${index}`}>
@@ -400,6 +566,7 @@ function ArtifactsPagination({ className, itemLabel, onPageChange, page, pageSiz
                 ) : (
                   <PaginationButton
                     aria-label={a.goToPage(itemLabel, item)}
+                    className="max-md:size-11"
                     isActive={page === item}
                     onClick={() => onPageChange(item)}
                   >
@@ -410,6 +577,7 @@ function ArtifactsPagination({ className, itemLabel, onPageChange, page, pageSiz
             ))}
             <PaginationItem>
               <PaginationNext
+                className="max-md:min-h-11 max-md:min-w-11"
                 disabled={page >= pageCount}
                 onClick={() => onPageChange(Math.min(pageCount, page + 1))}
               />
@@ -425,27 +593,41 @@ interface ArtifactImageCardProps {
   artifact: ArtifactRecord
   failedImage: boolean
   onImageError: (id: string) => void
-  onOpenChat: (sessionId: string) => void
+  onOpen: (artifact: ArtifactRecord) => void | Promise<void>
+  onOpenChat: (artifact: ArtifactRecord) => void | Promise<void>
 }
 
-function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: ArtifactImageCardProps) {
+function ArtifactImageCard({ artifact, failedImage, onImageError, onOpen, onOpenChat }: ArtifactImageCardProps) {
   const { t } = useI18n()
   const a = t.artifacts
   const kindLabel = artifact.kind === 'image' ? a.kindImage : artifact.kind === 'file' ? a.kindFile : a.kindLink
+
+  const displayLabel =
+    /^data:image\//i.test(artifact.value) && artifact.label === 'data:image' ? a.embeddedImage : artifact.label
+
+  const displayValue = artifactDisplayValue(artifact.value)
   const [src, setSrc] = useState('')
+  const [previewResolved, setPreviewResolved] = useState(false)
+  const [previewRequested, setPreviewRequested] = useState(false)
+  const isUntrustedWebImage = /^https?:/i.test(artifact.value) && !artifact.previewable
+
+  useEffect(() => setPreviewRequested(false), [artifact.id])
 
   useEffect(() => {
     let active = true
 
     setSrc('')
-    void artifactImageSrc(artifact.value, artifact.href)
+    setPreviewResolved(false)
+    void artifactImageSrc(artifact.value, artifact.href, artifact.previewable, artifact.profile, previewRequested)
       .then(nextSrc => {
         if (active) {
           setSrc(nextSrc)
+          setPreviewResolved(true)
         }
       })
       .catch(() => {
         if (active) {
+          setPreviewResolved(true)
           onImageError(artifact.id)
         }
       })
@@ -453,7 +635,17 @@ function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: 
     return () => {
       active = false
     }
-  }, [artifact.href, artifact.id, artifact.value, onImageError])
+  }, [
+    artifact.href,
+    artifact.id,
+    artifact.previewable,
+    artifact.profile,
+    artifact.value,
+    onImageError,
+    previewRequested
+  ])
+
+  const canLoadPreview = isUntrustedWebImage && previewResolved && !src && !failedImage
 
   return (
     <article className="group/artifact overflow-hidden rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
@@ -463,9 +655,35 @@ function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: 
           failedImage && 'cursor-default'
         )}
       >
+        {(failedImage || !src) && (
+          <div className="flex h-full w-full flex-col items-center justify-center gap-1.5">
+            <ArtifactPreviewThumbnail
+              ariaLabel={a.previewArtifact(displayLabel)}
+              artifact={artifact}
+              className="h-full w-full rounded-none border-0"
+            />
+            {canLoadPreview ? (
+              <Button
+                aria-label={a.loadPreviewFor(displayLabel)}
+                className="absolute bottom-2 min-h-9 max-md:min-h-11"
+                onClick={() => setPreviewRequested(true)}
+                size="sm"
+                type="button"
+                variant="outline"
+              >
+                {a.loadPreview}
+              </Button>
+            ) : (
+              (failedImage || (previewResolved && !src)) && (
+                <span className="absolute bottom-2 text-[0.625rem] text-muted-foreground">{a.previewUnavailable}</span>
+              )
+            )}
+          </div>
+        )}
         {!failedImage && src && (
           <ZoomableImage
-            alt={artifact.label}
+            actionButtonClassName="max-md:size-11 pointer-coarse:size-11 pointer-coarse:opacity-100"
+            alt={displayLabel}
             className="max-h-40 max-w-full cursor-zoom-in rounded-md object-contain"
             containerClassName="max-h-full"
             decoding="async"
@@ -483,18 +701,37 @@ function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: 
             <FileImage className="size-3" />
             {kindLabel}
           </div>
-          <div className="truncate text-[length:var(--conversation-caption-font-size)] font-medium">
-            {artifact.label}
-          </div>
-          <div className="mt-0.5 truncate text-[0.625rem] text-(--ui-text-tertiary)">{artifact.value}</div>
+          <div className="truncate text-[length:var(--conversation-caption-font-size)] font-medium">{displayLabel}</div>
+          <div className="mt-0.5 truncate text-[0.625rem] text-(--ui-text-tertiary)">{displayValue}</div>
         </div>
 
         <div className="truncate text-[0.625rem] text-(--ui-text-tertiary)">
-          {artifact.sessionTitle} · {formatArtifactTime(artifact.timestamp)}
+          {artifact.sessionTitle}
+          {artifact.profile !== 'default' && ` · ${artifact.profile}`} · {formatArtifactTime(artifact.timestamp)}
         </div>
 
         <div className="flex flex-wrap gap-1.5">
-          <Button onClick={() => onOpenChat(artifact.sessionId)} size="xs" type="button" variant="textStrong">
+          {artifact.href && (
+            <Button
+              aria-label={a.openArtifact(displayLabel)}
+              className="max-md:min-h-11 max-md:min-w-11"
+              onClick={() => void onOpen(artifact)}
+              size="xs"
+              type="button"
+              variant="textStrong"
+            >
+              <Eye className="size-3" />
+              {a.open}
+            </Button>
+          )}
+          <Button
+            aria-label={a.openSourceChat(displayLabel)}
+            className="max-md:min-h-11 max-md:min-w-11"
+            onClick={() => void onOpenChat(artifact)}
+            size="xs"
+            type="button"
+            variant="textStrong"
+          >
             <FolderOpen className="size-3" />
             {a.chat}
           </Button>
@@ -504,15 +741,105 @@ function ArtifactImageCard({ artifact, failedImage, onImageError, onOpenChat }: 
   )
 }
 
+function ArtifactMobileList({ artifacts, ctx }: { artifacts: ArtifactRecord[]; ctx: CellCtx }) {
+  return (
+    <div className="space-y-2" data-testid="artifact-mobile-list">
+      {artifacts.map(artifact => (
+        <ArtifactMobileCard artifact={artifact} ctx={ctx} key={artifact.id} />
+      ))}
+    </div>
+  )
+}
+
+function ArtifactMobileCard({ artifact, ctx }: { artifact: ArtifactRecord; ctx: CellCtx }) {
+  const { t } = useI18n()
+  const a = t.artifacts
+  const isLink = artifact.kind === 'link' && Boolean(artifact.href)
+  const fetchedTitle = useLinkTitle(isLink ? artifact.href : null)
+  const label = isLink ? fetchedTitle || urlSlugTitleLabel(artifact.href) : artifact.label
+  const location = isLink ? hostPathLabel(artifact.value) : artifactDisplayValue(artifact.value)
+  const copyLabel = isLink ? a.copyUrl : a.copyPath
+  const kindLabel = artifact.kind === 'link' ? a.kindLink : a.kindFile
+
+  return (
+    <article className="overflow-hidden rounded-lg border border-(--ui-stroke-tertiary) bg-(--ui-chat-bubble-background)">
+      <div className="flex min-w-0 items-start gap-2 p-2.5">
+        <ArtifactPreviewThumbnail
+          ariaLabel={a.previewArtifact(label)}
+          artifact={artifact}
+          className="h-14 w-16 shrink-0"
+        />
+        <div className="min-w-0 flex-1">
+          <div className="text-[0.625rem] uppercase tracking-[0.08em] text-(--ui-text-tertiary)">{kindLabel}</div>
+          <div className="mt-0.5 truncate text-xs font-medium">{label}</div>
+          <div className="group/mobile-location mt-1 flex min-w-0 items-center gap-1.5">
+            <Tip label={artifact.value}>
+              <div
+                className={cn(
+                  'min-w-0 flex-1 truncate text-[0.6875rem] text-(--ui-text-tertiary)',
+                  !isLink && 'font-mono'
+                )}
+              >
+                {location}
+              </div>
+            </Tip>
+            <CopyButton
+              appearance="icon"
+              buttonSize="icon-xs"
+              className="min-h-11 min-w-11 shrink-0 text-muted-foreground hover:text-foreground"
+              iconClassName="size-3.5"
+              label={copyLabel}
+              text={artifact.value}
+              title={copyLabel}
+            />
+          </div>
+          <div className="mt-1 truncate text-[0.6875rem] text-(--ui-text-tertiary)">
+            {artifact.sessionTitle}
+            {artifact.profile !== 'default' && ` · ${artifact.profile}`} · {formatArtifactTime(artifact.timestamp)}
+          </div>
+        </div>
+      </div>
+      <div className="flex items-center gap-2 border-t border-(--ui-stroke-tertiary) px-2.5 py-1.5">
+        {artifact.href && (
+          <Button
+            aria-label={a.openArtifact(label)}
+            className="min-h-11 min-w-11"
+            onClick={() => void ctx.onOpen(artifact)}
+            size="sm"
+            type="button"
+            variant="textStrong"
+          >
+            <Eye className="size-3.5" />
+            {a.open}
+          </Button>
+        )}
+        <Button
+          aria-label={a.openSourceChat(label)}
+          className="min-h-11 min-w-11"
+          onClick={() => void ctx.onOpenChat(artifact)}
+          size="sm"
+          type="button"
+          variant="textStrong"
+        >
+          <FolderOpen className="size-3.5" />
+          {a.chat}
+        </Button>
+      </div>
+    </article>
+  )
+}
+
 // Single click target for any row cell. External URLs render as <ExternalLink>;
 // local actions render as <button>. Padding lives here, NOT on the <td>, so
 // the entire cell area is hoverable and clickable in both branches.
 function ArtifactCellAction({
+  ariaLabel,
   children,
   href,
   onClick,
   title
 }: {
+  ariaLabel?: string
   children: React.ReactNode
   href?: string
   onClick?: () => void
@@ -521,6 +848,7 @@ function ArtifactCellAction({
   if (href) {
     return (
       <ExternalLink
+        aria-label={ariaLabel}
         className="flex h-full w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) font-normal text-(--ui-text-secondary) no-underline underline-offset-4 decoration-current/20 transition-colors hover:text-foreground hover:underline"
         href={href}
         showExternalIcon={false}
@@ -531,8 +859,17 @@ function ArtifactCellAction({
     )
   }
 
+  if (!onClick) {
+    return (
+      <div className="flex h-full w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) font-normal text-(--ui-text-secondary)">
+        {children}
+      </div>
+    )
+  }
+
   return (
     <RowButton
+      aria-label={ariaLabel}
       className="flex h-full w-full min-w-0 items-center gap-2 px-2.5 py-1.5 text-left text-[length:var(--conversation-caption-font-size)] leading-(--conversation-caption-line-height) font-normal text-(--ui-text-secondary) no-underline underline-offset-4 decoration-current/20 transition-colors hover:text-foreground hover:underline"
       onClick={onClick}
     >
@@ -542,23 +879,31 @@ function ArtifactCellAction({
 }
 
 function PrimaryCell({ artifact, ctx }: { artifact: ArtifactRecord; ctx: CellCtx }) {
-  const isLink = artifact.kind === 'link'
-  const Icon = isLink ? Link2 : FileText
+  const { t } = useI18n()
+  const isLink = artifact.kind === 'link' && Boolean(artifact.href)
+  const canOpen = Boolean(artifact.href)
   const fetchedTitle = useLinkTitle(isLink ? artifact.href : null)
   const label = isLink ? fetchedTitle || urlSlugTitleLabel(artifact.href) : artifact.label
 
   return (
     <ArtifactCellAction
+      ariaLabel={canOpen ? t.artifacts.openArtifact(label) : undefined}
       href={isLink ? artifact.href : undefined}
-      onClick={isLink ? undefined : () => void ctx.onOpen(artifact.href)}
+      onClick={isLink ? undefined : artifact.href ? () => void ctx.onOpen(artifact) : undefined}
       title={label}
     >
-      <span className="mt-0.5 grid size-6 shrink-0 place-items-center self-start rounded-md bg-(--ui-bg-tertiary) text-(--ui-text-tertiary)">
-        <Icon className="size-3.5" />
-      </span>
-      <span className={cn('min-w-0 flex-1', isLink ? 'wrap-anywhere' : 'truncate')}>
-        {label}
-        {isLink && <ExternalLinkIcon />}
+      <ArtifactPreviewThumbnail ariaLabel={t.artifacts.previewArtifact(artifact.label)} artifact={artifact} />
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 self-center">
+        <span className={cn('min-w-0', isLink ? 'wrap-anywhere' : 'truncate')}>
+          {label}
+          {isLink && <ExternalLinkIcon />}
+        </span>
+        {canOpen && (
+          <span className="flex items-center gap-1 text-[0.625rem] text-(--ui-text-tertiary)">
+            <Eye className="size-3" />
+            {t.artifacts.open}
+          </span>
+        )}
       </span>
     </ArtifactCellAction>
   )
@@ -585,7 +930,7 @@ function LocationCell({ artifact }: { artifact: ArtifactRecord; ctx: CellCtx }) 
       <CopyButton
         appearance="icon"
         buttonSize="icon-xs"
-        className="shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/location:opacity-100"
+        className="shrink-0 text-muted-foreground opacity-0 transition-opacity hover:text-foreground focus-visible:opacity-100 group-hover/location:opacity-100 pointer-coarse:opacity-100"
         iconClassName="size-3.5"
         label={copyLabel}
         text={artifact.value}
@@ -596,12 +941,19 @@ function LocationCell({ artifact }: { artifact: ArtifactRecord; ctx: CellCtx }) 
 }
 
 function SessionCell({ artifact, ctx }: { artifact: ArtifactRecord; ctx: CellCtx }) {
+  const { t } = useI18n()
+
   return (
-    <ArtifactCellAction onClick={() => ctx.onOpenChat(artifact.sessionId)} title={artifact.sessionTitle}>
+    <ArtifactCellAction
+      ariaLabel={t.artifacts.openSourceChat(artifact.label)}
+      onClick={() => void ctx.onOpenChat(artifact)}
+      title={artifact.sessionTitle}
+    >
       <span className="flex min-w-0 flex-col">
         <span className="truncate">{artifact.sessionTitle}</span>
         <span className="truncate text-[0.6875rem] font-normal text-(--ui-text-tertiary)">
           {formatArtifactTime(artifact.timestamp)}
+          {artifact.profile !== 'default' && ` · ${artifact.profile}`}
         </span>
       </span>
     </ArtifactCellAction>
@@ -615,7 +967,7 @@ const ARTIFACT_COLUMNS: readonly ArtifactColumn[] = [
     header: (filter, a) =>
       filter === 'link' ? a.colTitleLink : filter === 'file' ? a.colTitleFile : a.colTitleDefault,
     id: 'primary',
-    width: filter => (filter === 'link' ? 'w-[50%]' : 'w-[35%]')
+    width: filter => (filter === 'link' ? 'w-[50%]' : 'w-[40%]')
   },
   {
     Cell: LocationCell,
@@ -623,7 +975,7 @@ const ARTIFACT_COLUMNS: readonly ArtifactColumn[] = [
     header: (filter, a) =>
       filter === 'link' ? a.colLocationLink : filter === 'file' ? a.colLocationFile : a.colLocationDefault,
     id: 'location',
-    width: filter => (filter === 'link' ? 'w-[30%]' : 'w-[41%]')
+    width: filter => (filter === 'link' ? 'w-[30%]' : 'w-[36%]')
   },
   {
     Cell: SessionCell,
@@ -658,7 +1010,7 @@ function ArtifactTable({
       </thead>
       <tbody>
         {artifacts.map(artifact => (
-          <tr className="group/artifact" key={artifact.id}>
+          <tr className="group/artifact border-b border-(--ui-stroke-tertiary) last:border-b-0" key={artifact.id}>
             {ARTIFACT_COLUMNS.map(col => {
               const Cell = col.Cell
 
