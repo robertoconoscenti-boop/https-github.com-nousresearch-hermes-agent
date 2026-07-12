@@ -812,3 +812,16 @@ class TestShippedCatalog:
             assert entry.name
             assert entry.description
             assert entry.transport.type in ("stdio", "http")
+
+    def test_arcade_agent_defaults_to_async_pipeline(self, monkeypatch):
+        """Arcade stays pinned and exposes only its compact pipeline by default."""
+        monkeypatch.delenv("HERMES_OPTIONAL_MCPS", raising=False)
+        from hermes_cli.mcp_catalog import get_entry
+
+        entry = get_entry("arcade-agent")
+
+        assert entry is not None
+        assert entry.install is not None
+        assert entry.install.ref == "5a26cc6524d95537334ba5788cadfcaa6abfd45b"
+        assert entry.transport.command == "${INSTALL_DIR}/.venv/bin/arcade-mcp"
+        assert entry.tools.default_enabled == ["analyze", "get_full_result"]
