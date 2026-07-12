@@ -1997,6 +1997,11 @@ def _apply_env_overrides(config: GatewayConfig) -> None:
             config.platforms[Platform.BLUEBUBBLES].extra["require_mention"] = (
                 bluebubbles_require_mention.lower() in {"true", "1", "yes", "on"}
             )
+        bluebubbles_forward_owner_messages = getenv("BLUEBUBBLES_FORWARD_OWNER_MESSAGES")
+        if bluebubbles_forward_owner_messages is not None:
+            config.platforms[Platform.BLUEBUBBLES].extra["forward_owner_messages"] = (
+                bluebubbles_forward_owner_messages.lower() in {"true", "1", "yes", "on"}
+            )
         bluebubbles_mention_patterns = getenv("BLUEBUBBLES_MENTION_PATTERNS")
         if bluebubbles_mention_patterns:
             try:
