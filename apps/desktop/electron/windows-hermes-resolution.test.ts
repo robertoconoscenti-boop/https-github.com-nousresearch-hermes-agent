@@ -23,11 +23,35 @@ import fs from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
+import vm from 'node:vm'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
 function readMain() {
   return fs.readFileSync(path.join(__dirname, 'main.ts'), 'utf8').replace(/\r\n/g, '\n')
+}
+
+function mainFunction(name, globals = {}) {
+  const source = readMain()
+  const start = source.indexOf(`function ${name}(`)
+  assert.notEqual(start, -1, `missing ${name} in main.ts`)
+
+  let paramsDepth = 0
+  let bodyStart = start
+  for (; bodyStart < source.length; bodyStart += 1) {
+    if (source[bodyStart] === '(') paramsDepth += 1
+    if (source[bodyStart] === ')') paramsDepth -= 1
+    if (paramsDepth === 0 && source[bodyStart] === '{') break
+  }
+  let depth = 0
+  let end = bodyStart
+  for (; end < source.length; end += 1) {
+    if (source[end] === '{') depth += 1
+    if (source[end] === '}') depth -= 1
+    if (depth === 0) break
+  }
+
+  return vm.runInNewContext(`(${source.slice(start, end + 1)})`, globals)
 }
 
 test('findOnPath tries PATHEXT extensions before the bare (empty) name on Windows', () => {
@@ -62,6 +86,51 @@ test('Windows bootstrap recovery chooses --update when any real-install signal i
     /updaterArgs = fileExists\(venvHermes\) \?/,
     'recovery regressed to gating only on the hermes.exe shim, which forces destructive --repair'
   )
+})
+
+test('desktop update handoff uses the profile/base home ladder consistently', () => {
+  const winPath = path.win32
+  const profileHome = 'C:\\Users\\Ada\\AppData\\Local\\hermes\\profiles\\work'
+  const baseHome = 'C:\\Users\\Ada\\AppData\\Local\\hermes'
+  const candidatesFor = mainFunction('hermesHomeCandidates', { HERMES_HOME: profileHome, path: winPath })
+  const candidates = candidatesFor(profileHome)
+
+  assert.deepEqual([...candidates], [profileHome, baseHome])
+  assert.deepEqual([...candidatesFor('C:\\Users\\Ada\\.hermes')], ['C:\\Users\\Ada\\.hermes'])
+
+  const checks = []
+  const resolveUpdater = mainFunction('resolveUpdaterBinary', {
+    HERMES_HOME: profileHome,
+    IS_WINDOWS: true,
+    fileExists: candidate => candidate === winPath.join(baseHome, 'hermes-setup.exe'),
+    path: winPath,
+    rememberLog: message => checks.push(message)
+  })
+  assert.equal(
+    resolveUpdater(candidates, { isWindows: true, exists: candidate => candidate === winPath.join(baseHome, 'hermes-setup.exe') }),
+    winPath.join(baseHome, 'hermes-setup.exe')
+  )
+  assert.equal(checks.length, 1, 'base-home fallback should be logged')
+
+  const markerHomes = mainFunction('updateMarkerHomes', { HERMES_HOME: profileHome })
+  assert.deepEqual([...markerHomes(baseHome, candidates)], [baseHome, profileHome])
+
+  const handoffContext = mainFunction('updaterHandoffContext', {
+    HERMES_HOME: profileHome,
+    IS_WINDOWS: true,
+    path: winPath,
+    process: { env: { PATH: 'inherited', KEEP: 'yes' } },
+    updaterHermesHome: updater => winPath.dirname(updater),
+    resolveUpdateRootForHermesHome: home => winPath.join(home, 'hermes-agent'),
+    pathWithHermesManagedNodeForHome: (home, venvBin) => `managed:${home};${venvBin};inherited`
+  })
+  const handoff = handoffContext(winPath.join(baseHome, 'hermes-setup.exe'))
+
+  assert.equal(handoff.handoffHome, baseHome)
+  assert.equal(handoff.spawnOptions.cwd, baseHome)
+  assert.equal(handoff.spawnOptions.env.HERMES_HOME, baseHome)
+  assert.equal(handoff.spawnOptions.env.PATH, `managed:${baseHome};${winPath.join(baseHome, 'hermes-agent', 'venv', 'Scripts')};inherited`)
+  assert.equal(handoff.spawnOptions.env.KEEP, 'yes')
 })
 
 test('unwrapWindowsVenvHermesCommand smoke-tests the venv python before trusting it', () => {
