@@ -97,25 +97,11 @@ from tools.tool_backend_helpers import (  # noqa: F401
     nous_tool_gateway_unavailable_message,
     prefers_gateway,
 )
+from tools.agentwiki_routing import maybe_agentwiki_route_search
 from tools.url_safety import async_is_safe_url, normalize_url_for_request, sensitive_query_param_name
 import sys
 
 logger = logging.getLogger(__name__)
-
-
-def _web_extract_url(value: Any) -> Optional[str]:
-    """Return a usable URL from a model-supplied extract item.
-
-    Models sometimes forward a complete web-search result instead of its URL.
-    Accept the two common URL keys, but reject missing/non-string values rather
-    than stringifying arbitrary objects into misleading fetch targets.
-    """
-    if isinstance(value, dict):
-        value = value.get("url") or value.get("href")
-    if not isinstance(value, str):
-        return None
-    value = value.strip()
-    return value or None
 
 
 # ─── Backend Selection ────────────────────────────────────────────────────────
@@ -147,11 +133,7 @@ def _load_web_config() -> dict:
     """Load the ``web:`` section from ~/.hermes/config.yaml."""
     try:
         from hermes_cli.config import load_config
-        # ``or {}``: a present-but-null ``web:`` section (YAML ``web:`` with no
-        # body) makes ``.get("web", {})`` return None, which would break every
-        # caller that does ``_load_web_config().get(...)``. Honor the ``-> dict``
-        # contract so callers never see None.
-        return load_config().get("web") or {}
+        return load_config().get("web", {})
     except (ImportError, Exception):
         return {}
 
@@ -672,6 +654,19 @@ def web_search_tool(query: str, limit: int = 5) -> str:
         if is_interrupted():
             return tool_error("Interrupted", success=False)
 
+        web_config = _load_web_config()
+        agentwiki_result = maybe_agentwiki_route_search(query, web_config, limit=limit)
+        decision_record = agentwiki_result.decision.log_record(query)
+        if agentwiki_result.response_data is not None:
+            response_data = agentwiki_result.response_data
+            debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
+            result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
+            debug_call_data["final_response_size"] = len(result_json)
+            debug_call_data["agentwiki_decision"] = decision_record
+            _debug.log_call("web_search_tool", debug_call_data)
+            _debug.save()
+            return result_json
+
         # Dispatch through the web search registry. All 7 providers
         # (brave-free, ddgs, searxng, exa, parallel, tavily, firecrawl)
         # now live as plugins; the dispatcher is just a registry lookup +
@@ -722,9 +717,19 @@ def web_search_tool(query: str, limit: int = 5) -> str:
             )
             response_data = provider.search(query, limit)
 
+        response_data.setdefault("source_routing", {
+            "selected_source": "web_search",
+            "selected_wiki_slug": agentwiki_result.decision.selected_wiki_slug,
+            "selection_reason": agentwiki_result.decision.reason,
+            "current_as_used": agentwiki_result.decision.current_as_used,
+            "pages_fetched_count": agentwiki_result.decision.pages_fetched_count,
+            "fallback_occurred": bool(agentwiki_result.decision.fallback_occurred or agentwiki_result.decision.reason != "disabled"),
+        })
+
         debug_call_data["results_count"] = len(response_data.get("data", {}).get("web", []))
         result_json = json.dumps(response_data, indent=2, ensure_ascii=False)
         debug_call_data["final_response_size"] = len(result_json)
+        debug_call_data["agentwiki_decision"] = decision_record
         _debug.log_call("web_search_tool", debug_call_data)
         _debug.save()
         return result_json
@@ -741,7 +746,7 @@ def web_search_tool(query: str, limit: int = 5) -> str:
 
 
 async def web_extract_tool(
-    urls: List[Any],
+    urls: List[str],
     format: str = None,
     char_limit: Optional[int] = None,
 ) -> str:
@@ -757,8 +762,7 @@ async def web_extract_tool(
     ``[IMAGE: alt]`` placeholders (real image URLs are preserved as links).
 
     Args:
-        urls (List[Any]): URL strings or search-result objects containing a
-            string ``url`` or ``href`` field
+        urls (List[str]): List of URLs to extract content from
         format (str): Desired output format ("markdown" or "html", optional)
         char_limit (Optional[int]): Per-page char budget sent to the model
             (default: web.extract_char_limit or 15000). Larger pages truncate.
@@ -778,21 +782,7 @@ async def web_extract_tool(
     from agent.redact import _PREFIX_RE
     from urllib.parse import unquote
     normalized_urls: List[str] = []
-    normalized_indices: List[int] = []
-    invalid_urls: Dict[int, Dict[str, Any]] = {}
-    for index, item in enumerate(urls):
-        _url = _web_extract_url(item)
-        if _url is None:
-            invalid_urls[index] = {
-                "url": "",
-                "title": "",
-                "content": "",
-                "error": (
-                    f"Invalid URL item at index {index}: expected a URL string "
-                    "or an object with a string 'url' or 'href' field"
-                ),
-            }
-            continue
+    for _url in urls:
         normalized_url = normalize_url_for_request(_url)
         if (
             _PREFIX_RE.search(_url)
@@ -817,7 +807,6 @@ async def web_extract_tool(
                 ),
             })
         normalized_urls.append(normalized_url)
-        normalized_indices.append(index)
 
     debug_call_data = {
         "parameters": {
@@ -839,17 +828,15 @@ async def web_extract_tool(
 
         # ── SSRF protection — filter out private/internal URLs before any backend ──
         safe_urls = []
-        safe_indices = []
-        ssrf_blocked: Dict[int, Dict[str, Any]] = {}
-        for index, url in zip(normalized_indices, normalized_urls):
+        ssrf_blocked: List[Dict[str, Any]] = []
+        for url in normalized_urls:
             if not await async_is_safe_url(url):
-                ssrf_blocked[index] = {
+                ssrf_blocked.append({
                     "url": url, "title": "", "content": "",
                     "error": "Blocked: URL targets a private or internal network address",
-                }
+                })
             else:
                 safe_urls.append(url)
-                safe_indices.append(index)
 
         # Dispatch only safe URLs to the configured backend
         if not safe_urls:
@@ -943,25 +930,9 @@ async def web_extract_tool(
                     provider.extract, safe_urls, format=format
                 )
 
-        # Reconstruct the original input order across invalid, blocked, and
-        # provider-processed entries. Providers are expected to preserve the
-        # order of the safe URL list they receive.
-        if invalid_urls or ssrf_blocked:
-            safe_results = {
-                index: (
-                    results[position]
-                    if position < len(results)
-                    else {
-                        "url": safe_urls[position],
-                        "title": "",
-                        "content": "",
-                        "error": "Extract backend returned no result for this URL",
-                    }
-                )
-                for position, index in enumerate(safe_indices)
-            }
-            by_index = {**safe_results, **ssrf_blocked, **invalid_urls}
-            results = [by_index[index] for index in range(len(urls))]
+        # Merge any SSRF-blocked results back in
+        if ssrf_blocked:
+            results = ssrf_blocked + results
 
         response = {"results": results}
         
@@ -1057,11 +1028,9 @@ def check_web_api_key() -> bool:
     :func:`_is_backend_available`, which delegates non-legacy names to the
     registry.
     """
-    # ``or ""``: a null ``web.backend`` value yields None from ``.get``, and
-    # ``None.lower()`` would raise. Mirrors ``_get_backend``.
-    configured = (_load_web_config().get("backend") or "").lower().strip()
-    if configured and _is_backend_available(configured):
-        return True
+    configured = _load_web_config().get("backend", "").lower().strip()
+    if configured:
+        return _is_backend_available(configured)
     # Any built-in backend with credentials present. This is a boolean OR, so
     # unlike _get_backend() the probe order is irrelevant.
     if any(_is_backend_available(backend) for backend in _LEGACY_WEB_BACKENDS):
@@ -1169,13 +1138,13 @@ from tools.registry import registry, tool_error
 
 WEB_SEARCH_SCHEMA = {
     "name": "web_search",
-    "description": "Search the web for information. Returns up to 5 results by default with titles, URLs, and descriptions. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
+    "description": "Search the web for information. When web.agentwikis is enabled, Hermes may consult a configured Agent Wiki first for covered, non-time-sensitive domains; otherwise it falls back to the configured web backend. Returns up to 5 results by default with titles, URLs, and descriptions. The query is passed through to the configured backend, so operators such as site:domain, filetype:pdf, intitle:word, -term, and \"exact phrase\" may work when the backend supports them.",
     "parameters": {
         "type": "object",
         "properties": {
             "query": {
                 "type": "string",
-                "description": "The search query to look up on the web. You may include backend-supported operators such as site:example.com, filetype:pdf, intitle:word, -term, or \"exact phrase\"."
+                "description": "The search query to look up on the web. If Agent Wiki routing is enabled and the query matches a configured domain that is still fresh enough, Hermes may return raw-markdown-backed Agent Wiki results before web search. You may include backend-supported operators such as site:example.com, filetype:pdf, intitle:word, -term, or \"exact phrase\"."
             },
             "limit": {
                 "type": "integer",

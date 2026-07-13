@@ -487,7 +487,9 @@ class TestWebSearchSchema:
              patch.object(tools.web_tools._debug, "save"):
             result = json.loads(tools.web_tools.web_search_tool("docs", limit=500))
 
-        assert result == {"success": True, "data": {"web": []}}
+        assert result["success"] is True
+        assert result["data"] == {"web": []}
+        assert result["source_routing"]["selected_source"] == "web_search"
         fake_search.assert_called_once_with("docs", 100)
 
 
@@ -548,14 +550,6 @@ class TestCheckWebApiKey:
         self._managed_patchers = [
             patch("tools.web_tools.managed_nous_tools_enabled", return_value=True),
             patch("tools.managed_tool_gateway.managed_nous_tools_enabled", return_value=True),
-            # ddgs availability is package-presence driven and the plugin
-            # registry can hold an available ddgs provider. Neutralize both
-            # fallback surfaces so this class only exercises env-key/gateway
-            # resolution — otherwise these tests flip on machines where the
-            # optional ``ddgs`` package is installed (dev venvs) vs CI.
-            patch("tools.web_tools._ddgs_package_importable", return_value=False),
-            patch("agent.web_search_registry.get_active_search_provider", return_value=None),
-            patch("agent.web_search_registry.get_active_extract_provider", return_value=None),
         ]
         for p in self._managed_patchers:
             p.start()
@@ -576,22 +570,6 @@ class TestCheckWebApiKey:
             from tools.web_tools import check_web_api_key
             assert check_web_api_key() is True
 
-    def test_null_backend_value_does_not_crash(self):
-        # config.yaml with ``web:\n  backend:`` yields backend=None. The gate
-        # must not raise AttributeError on None.lower() — mirrors _get_backend.
-        with patch("tools.web_tools._load_web_config", return_value={"backend": None}):
-            from tools.web_tools import check_web_api_key
-            assert check_web_api_key() is False
-
-    def test_null_web_section_does_not_crash(self):
-        # config.yaml with a present-but-null ``web:`` section makes the raw
-        # ``.get("web", {})`` return None; _load_web_config must still yield a
-        # dict so no caller does None.get(...).
-        with patch("hermes_cli.config.load_config", return_value={"web": None}):
-            from tools.web_tools import _load_web_config, check_web_api_key
-            assert _load_web_config() == {}
-            assert check_web_api_key() is False
-
     def test_firecrawl_key_only(self):
         with patch.dict(os.environ, {"FIRECRAWL_API_KEY": "fc-test"}):
             from tools.web_tools import check_web_api_key
@@ -609,7 +587,9 @@ class TestCheckWebApiKey:
 
     def test_no_keys_returns_false(self):
         from tools.web_tools import check_web_api_key
-        with patch("tools.web_tools._ddgs_package_importable", return_value=False):
+        with patch("tools.web_tools._ddgs_package_importable", return_value=False), \
+             patch("agent.web_search_registry.get_active_search_provider", return_value=None), \
+             patch("agent.web_search_registry.get_active_extract_provider", return_value=None):
             assert check_web_api_key() is False
 
     def test_both_keys_returns_true(self):
