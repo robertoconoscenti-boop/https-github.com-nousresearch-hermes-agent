@@ -9061,6 +9061,7 @@ def _run_prompt_submit(
         home_token = None  # per-turn HERMES_HOME override for a resumed remote profile
         goal_followup = None  # set by the post-turn goal hook below
         claimed_notifications_consumed = False
+        history_adopted = False
         try:
             from tools.approval import (
                 reset_current_session_key,
@@ -9250,6 +9251,7 @@ def _run_prompt_submit(
                             _clean_returned_user_message(result["messages"], len(history), persist_user_message) if persist_user_message is not None else None
                             session["history"] = result["messages"]
                             session["history_version"] = history_version + 1
+                            history_adopted = True
                         else:
                             # History mutated externally during the turn
                             # (undo/compress/retry/rollback now guard on
@@ -9324,7 +9326,7 @@ def _run_prompt_submit(
             with session["history_lock"]:
                 _clear_inflight_turn(session)
             _emit("message.complete", sid, payload)
-            claimed_notifications_consumed = status == "complete"
+            claimed_notifications_consumed = status == "complete" and history_adopted
 
             # ── /goal continuation (Ralph-style loop) ─────────────────
             # After every TUI turn, if a /goal is active, ask the judge
