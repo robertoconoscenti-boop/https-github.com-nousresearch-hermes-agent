@@ -1626,6 +1626,90 @@ def _verify_reapable_browser_daemon(daemon_pid: int, socket_dir: str,
     return True
 
 
+def _kill_orphaned_chromium_processes(session_name: str) -> int:
+    """Kill Chromium processes orphaned by a dead agent-browser daemon.
+
+    When the agent-browser daemon (a Node process) dies before its owner
+    cleans up, Chromium child processes it spawned are reparented to PID 1
+    and left running indefinitely — consuming CPU and memory with no one to
+    shut them down.  The daemon's ``.pid`` file points at the dead Node
+    process, so the reaper's normal tree-kill path (which walks children of
+    the *daemon* PID) never reaches them.
+
+    We cannot map Chromium's ``--user-data-dir`` UUID back to a specific
+    session's socket directory, so this function targets **all** orphaned
+    agent-browser Chromium processes (PPID == 1 + ``agent-browser-chrome-``
+    cmdline pattern), not just those from ``session_name``.  This is safe
+    because any agent-browser Chromium with PPID 1 is a true orphan whose
+    daemon is gone — leaving it running is the same resource leak this fix
+    addresses.  Active sessions are unaffected: their Chromium still has
+    the live daemon as parent (PPID != 1).
+
+    Security: the ``agent-browser-chrome-`` prefix is specific to
+    agent-browser-spawned Chromium and distinct from user-installed
+    Chrome/Chromium.  The PPID==1 check ensures we only kill true orphans,
+    not Chromium children of a still-running daemon.  Same-user only
+    (psutil can only signal same-user processes).
+
+    Args:
+        session_name: Used for logging context only; the actual kill
+            criteria are orphaned parent + agent-browser cmdline pattern.
+
+    Returns the number of Chromium processes killed.
+    """
+    try:
+        import psutil
+    except ImportError:
+        logger.warning(
+            "Cannot scan for orphaned Chromium (session %s): psutil unavailable",
+            session_name)
+        return 0
+
+    killed = 0
+    # Collect the actual proc objects we terminated so we can wait on them
+    # without re-scanning the entire process table.
+    terminated_procs = []
+
+    for proc in psutil.process_iter(["pid", "name", "cmdline", "ppid"]):
+        try:
+            cmdline = " ".join(proc.info["cmdline"] or [])
+            # Match agent-browser-spawned Chromium by its user-data-dir pattern.
+            if "agent-browser-chrome-" not in cmdline:
+                continue
+            if "--user-data-dir=" not in cmdline:
+                continue
+            # Only kill true orphans: Chromium whose parent (the daemon)
+            # has died, causing reparenting to PID 1 (init).  Chromium
+            # belonging to a *live* daemon still has the daemon as its
+            # parent and must not be touched.
+            if proc.info["ppid"] != 1:
+                continue
+            proc.terminate()
+            terminated_procs.append(proc)
+            killed += 1
+            logger.info(
+                "Killed orphaned Chromium PID %d (session %s, daemon gone)",
+                proc.info["pid"], session_name)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            continue
+        except Exception as exc:
+            logger.debug("Error scanning process %d for orphaned Chromium: %s",
+                         getattr(proc, 'pid', -1), exc)
+
+    # Give SIGTERM a moment, then escalate to SIGKILL for any survivors
+    if terminated_procs:
+        gone, alive = psutil.wait_procs(terminated_procs, timeout=3)
+        for proc in alive:
+            try:
+                proc.kill()
+                logger.info("Force-killed orphaned Chromium PID %d (session %s)",
+                            proc.pid, session_name)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+
+    return killed
+
+
 def _reap_orphaned_browser_sessions():
     """Scan for orphaned agent-browser daemon processes from previous runs.
 
@@ -1714,10 +1798,17 @@ def _reap_orphaned_browser_sessions():
             shutil.rmtree(socket_dir, ignore_errors=True)
             continue
 
-        # Check if the daemon is still alive. ``os.kill(pid, 0)`` on Windows
+        # Check if the daemon is still alive.  ``os.kill(pid, 0)`` on Windows
         # is NOT a no-op — use the handle-based existence check.
         from gateway.status import _pid_exists
         if not _pid_exists(daemon_pid):
+            # The daemon is gone, but it may have left behind Chromium children.
+            # Once the daemon dies unexpectedly, those Chromium processes are
+            # reparented to PID 1.  We cannot map Chromium's --user-data-dir UUID
+            # back to this socket directory, so only terminate agent-browser
+            # Chromium processes that are already orphaned.  Active sessions still
+            # have a live daemon parent and are skipped.
+            _kill_orphaned_chromium_processes(session_name)
             shutil.rmtree(socket_dir, ignore_errors=True)
             continue
 
