@@ -309,28 +309,32 @@ class TestProfileConfigMerge:
 
     def test_profile_skipped_when_flag_set(self, tmp_path, monkeypatch):
         """HERMES_IGNORE_USER_CONFIG=1 skips profile config too."""
+        # Use a sentinel key that cannot appear from built-in defaults
         root_yaml = textwrap.dedent("""\
-            display:
-              compact: true
+            agent:
+              sentinel_root: root_value
             """).lstrip()
         (tmp_path / "config.yaml").write_text(root_yaml)
 
-        profile_dir = tmp_path / "profiles" / "ignored"
+        profile_dir = tmp_path / "profiles" / "flagged"
         profile_dir.mkdir(parents=True)
         profile_yaml = textwrap.dedent("""\
-            display:
-              compact: false
+            agent:
+              sentinel_profile: profile_value
             """).lstrip()
         (profile_dir / "config.yaml").write_text(profile_yaml)
 
-        monkeypatch.setenv("HERMES_PROFILE", "ignored")
+        monkeypatch.setenv("HERMES_PROFILE", "flagged")
         monkeypatch.setenv("HERMES_IGNORE_USER_CONFIG", "1")
         load_cli_config = self._reload_cli(monkeypatch, tmp_path)
 
         cfg = load_cli_config()
-        # Built-in default for compact is True
-        assert cfg["display"]["compact"] is True, (
-            "profile override must be skipped when ignore flag is set"
+        # Both root and profile are skipped — sentinels must not appear
+        assert "sentinel_root" not in cfg.get("agent", {}), (
+            "root config must be skipped when ignore flag is set"
+        )
+        assert "sentinel_profile" not in cfg.get("agent", {}), (
+            "profile config must also be skipped when ignore flag is set"
         )
 
     def test_no_profile_env_does_nothing(self, tmp_path, monkeypatch):
