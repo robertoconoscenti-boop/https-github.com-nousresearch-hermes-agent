@@ -361,7 +361,7 @@ describe('PaneShell composition', () => {
     expect(paneCell.getAttribute('data-pane-physical-side')).toBe('right')
 
     mockWidth(paneCell, 240)
-    const separator = rendered.getByLabelText('Resize files')
+    const separator = rendered.getByRole('separator')
 
     expect(separator.className).toContain('left-0')
 

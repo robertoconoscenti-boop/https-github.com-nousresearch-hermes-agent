@@ -354,7 +354,7 @@ export function Pane({
   resizable = false,
   width
 }: PaneProps) {
-  const { locale } = useI18n()
+  const { locale, t } = useI18n()
   const ctx = useContext(PaneShellContext)
   const paneStates = useStore($paneStates)
   const registered = useRef(false)
@@ -554,7 +554,7 @@ export function Pane({
     >
       {canResize && (
         <div
-          aria-label={`Resize ${id}`}
+          aria-label={t.common.resizePane(id)}
           aria-orientation={sash.orientation}
           className={cn(
             'group absolute z-20 [-webkit-app-region:no-drag]',
