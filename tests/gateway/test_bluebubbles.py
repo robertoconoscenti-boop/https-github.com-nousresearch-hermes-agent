@@ -769,11 +769,13 @@ class TestBlueBubblesWebhookHandling:
     async def test_duplicate_attachment_webhook_variant_is_content_deduped(self, monkeypatch):
         adapter = _make_adapter(monkeypatch, send_read_receipts=False)
         handled = []
+        downloaded = []
 
         async def fake_handle_message(event):
             handled.append((event.message_id, event.media_urls))
 
         async def fake_download_attachment(att_guid, attachment):
+            downloaded.append(att_guid)
             return f"/tmp/{att_guid}.jpg"
 
         monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
@@ -806,6 +808,41 @@ class TestBlueBubblesWebhookHandling:
         await asyncio.sleep(0)
 
         assert handled == [("msg-photo-a", ["/tmp/att-same.jpg"])]
+        assert downloaded == ["att-same"]
+
+    @pytest.mark.asyncio
+    async def test_exact_attachment_replay_is_deduped_before_download(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, send_read_receipts=False)
+        handled = []
+        downloaded = []
+
+        async def fake_handle_message(event):
+            handled.append(event.message_id)
+
+        async def fake_download_attachment(att_guid, attachment):
+            downloaded.append(att_guid)
+            return f"/tmp/{att_guid}.jpg"
+
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        monkeypatch.setattr(adapter, "_download_attachment", fake_download_attachment)
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "msg-photo-replay",
+                "text": "",
+                "handle": {"address": "user@example.com"},
+                "isFromMe": False,
+                "chatIdentifier": "user@example.com",
+                "attachments": [{"guid": "att-replay", "mimeType": "image/jpeg"}],
+            },
+        }
+
+        await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        await asyncio.sleep(0)
+
+        assert handled == ["msg-photo-replay"]
+        assert downloaded == ["att-replay"]
 
     @pytest.mark.asyncio
     async def test_duplicate_guid_and_text_only_processes_once(self, monkeypatch):
@@ -1309,7 +1346,7 @@ class TestBlueBubblesAttachmentDownload:
 
 
 class TestBlueBubblesWebhookUrl:
-    """_webhook_url property normalises local hosts to 'localhost'."""
+    """_webhook_url preserves the listener address family."""
 
     def test_default_host(self, monkeypatch):
         adapter = _make_adapter(monkeypatch)
@@ -1317,11 +1354,23 @@ class TestBlueBubblesWebhookUrl:
         assert str(adapter.webhook_port) in adapter._webhook_url
         assert adapter.webhook_path in adapter._webhook_url
 
-    @pytest.mark.parametrize("host", ["0.0.0.0", "127.0.0.1", "localhost", "::"])
-    def test_local_hosts_normalized(self, monkeypatch, host):
+    @pytest.mark.parametrize(
+        ("host", "expected"),
+        [
+            ("0.0.0.0", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("localhost", "localhost"),
+            ("::", "[::1]"),
+            ("::1", "[::1]"),
+        ],
+    )
+    def test_local_hosts_preserve_address_family(self, monkeypatch, host, expected):
         adapter = _make_adapter(monkeypatch, webhook_host=host)
-        expected = "127.0.0.1" if host == "127.0.0.1" else "localhost"
         assert adapter._webhook_url.startswith(f"http://{expected}:")
+
+    def test_custom_ipv6_host_is_bracketed(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, webhook_host="2001:db8::5")
+        assert adapter._webhook_url.startswith("http://[2001:db8::5]:")
 
     def test_custom_host_preserved(self, monkeypatch):
         adapter = _make_adapter(monkeypatch, webhook_host="192.168.1.50")
@@ -1535,6 +1584,31 @@ class TestBlueBubblesWebhookRegistration:
                 {"url": url, "events": ["new-message", "updated-message"]},
             )
         ]
+
+    def test_register_aborts_replacement_when_stale_delete_fails(self, monkeypatch):
+        """A failed DELETE must not add another active webhook registration."""
+        import asyncio
+
+        adapter = _make_adapter(monkeypatch)
+        url = adapter._webhook_register_url
+        posted = []
+        adapter.client = self._mock_client(
+            get_response={
+                "status": 200,
+                "data": [{"id": 7, "url": url, "events": ["new-message"]}],
+            },
+            delete_ok=False,
+        )
+
+        async def tracking_post(path, payload):
+            posted.append((path, payload))
+            return {"status": 200}
+
+        adapter._api_post = tracking_post
+        ok = asyncio.get_event_loop().run_until_complete(adapter._register_webhook())
+
+        assert ok is False
+        assert posted == []
 
     def test_register_returns_false_without_client(self, monkeypatch):
         import asyncio

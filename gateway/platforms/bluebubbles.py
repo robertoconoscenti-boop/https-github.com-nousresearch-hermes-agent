@@ -562,8 +562,15 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # Preserve an explicit IPv4 loopback. On macOS the BlueBubbles Node
         # process can resolve ``localhost`` to IPv6 ::1 while the aiohttp
         # listener is bound to 127.0.0.1, causing inbound webhooks to fail.
-        if host in {"0.0.0.0", "localhost", "::"}:
-            host = "localhost"
+        # Wildcard listeners need a concrete loopback registration address,
+        # and IPv6 literals must be bracketed in URLs. Do not rewrite an
+        # IPv6-bound listener to an IPv4 address that may not reach it.
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "::1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"http://{host}:{self.webhook_port}{self.webhook_path}"
 
     @property
@@ -1277,6 +1284,19 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             if has_retraction or not has_edit:
                 return web.Response(text="ok")
 
+        # Gate exact replays and immediate cross-shape webhook variants before
+        # attachment downloads. Otherwise a suppressed duplicate can still
+        # repeat network/cache side effects even though it is never dispatched.
+        dedup_key = self._message_dedup_key(payload, record, text)
+        content_dedup_key, content_variant = self._message_content_dedup_key(
+            payload, record, text
+        )
+        if self._is_duplicate_inbound_message(
+            dedup_key, content_dedup_key, content_variant
+        ):
+            logger.info("[bluebubbles] duplicate inbound webhook ignored")
+            return web.Response(text="ok")
+
         # --- Inbound attachment handling ---
         attachments = record.get("attachments") or []
         media_urls: List[str] = []
@@ -1312,16 +1332,6 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if not text and media_urls:
             text = "(attachment)"
         # --- End attachment handling ---
-
-        dedup_key = self._message_dedup_key(payload, record, text)
-        content_dedup_key, content_variant = self._message_content_dedup_key(
-            payload, record, text
-        )
-        if self._is_duplicate_inbound_message(
-            dedup_key, content_dedup_key, content_variant
-        ):
-            logger.info("[bluebubbles] duplicate inbound webhook ignored")
-            return web.Response(text="ok")
 
         chat_guid = self._value(
             record.get("chatGuid"),
