@@ -5903,6 +5903,15 @@ class SessionDB:
             for delegate_id in removed_delegate_ids:
                 self._remove_session_files(sessions_dir, delegate_id)
             self._remove_session_files(sessions_dir, session_id)
+            # Drop the per-session delegate budget entry so the module-level
+            # dict in tools.delegate_tool does not grow unbounded in long-
+            # running gateway processes. Lazy import + try/except keeps this
+            # layer decoupled from the tools layer.
+            try:
+                from tools.delegate_tool import cleanup_session_budget
+                cleanup_session_budget(session_id)
+            except Exception:
+                pass
         return bool(deleted)
 
     def delete_session_if_empty(
@@ -6028,6 +6037,13 @@ class SessionDB:
             self._remove_session_files(sessions_dir, sid)
         for sid in removed_ids:
             self._remove_session_files(sessions_dir, sid)
+        # Drop per-session delegate budget entries for all deleted sessions.
+        try:
+            from tools.delegate_tool import cleanup_session_budget
+            for sid in removed_ids:
+                cleanup_session_budget(sid)
+        except Exception:
+            pass
         return count
 
     def count_empty_sessions(self) -> int:
@@ -6120,6 +6136,13 @@ class SessionDB:
         count = self._execute_write(_do)
         for sid in removed_ids:
             self._remove_session_files(sessions_dir, sid)
+        # Drop per-session delegate budget entries for all deleted sessions.
+        try:
+            from tools.delegate_tool import cleanup_session_budget
+            for sid in removed_ids:
+                cleanup_session_budget(sid)
+        except Exception:
+            pass
         return count
 
     @staticmethod
@@ -6367,6 +6390,13 @@ class SessionDB:
         # Clean up on-disk files outside the DB transaction
         for sid in removed_ids:
             self._remove_session_files(sessions_dir, sid)
+        # Drop per-session delegate budget entries for all pruned sessions.
+        try:
+            from tools.delegate_tool import cleanup_session_budget
+            for sid in removed_ids:
+                cleanup_session_budget(sid)
+        except Exception:
+            pass
         return count
 
     # ── Meta key/value (for scheduler bookkeeping) ──
