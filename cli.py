@@ -8928,6 +8928,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 qcmd = quick_commands[base_cmd.lstrip("/")]
                 if qcmd.get("type") == "exec":
                     import subprocess
+                    from hermes_cli._subprocess_compat import _shell_quote
                     exec_cmd = qcmd.get("command", "")
                     if exec_cmd:
                         try:
@@ -8938,6 +8939,10 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                             # has all API keys in os.environ.
                             from tools.environments.local import _sanitize_subprocess_env
                             sanitized_env = _sanitize_subprocess_env(os.environ.copy())
+                            # Append user arguments to the command
+                            user_args = cmd_original[len(base_cmd):].strip()
+                            if user_args:
+                                exec_cmd = f"{exec_cmd} {_shell_quote(user_args)}"
                             result = subprocess.run(
                                 exec_cmd, shell=True, capture_output=True,
                                 text=True, timeout=30, env=sanitized_env
