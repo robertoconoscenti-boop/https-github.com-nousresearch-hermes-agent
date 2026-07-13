@@ -5060,22 +5060,78 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         cont = " | Continuous" if self._voice_continuous else ""
         return [("class:voice-status", f" 🎤 Voice mode{tts}{cont}  —  {label} to record ")]
 
+    _STATUS_BAR_PLUGIN_CACHE_TTL = 1.0
+
+    def _get_status_bar_plugin_values(self, snapshot: Dict[str, Any]) -> List[str]:
+        """Return fail-closed, display-ready status-bar hook values.
+
+        Results are cached briefly because this method runs on prompt_toolkit's
+        repaint path; plugin callbacks must not stall every frame. The hook is
+        still resolved for each cache refresh so plugin loading and tests can
+        replace the module-level dispatcher without leaving a stale reference.
+        Its aggregate contract is deliberately a list, not an arbitrary
+        iterable: accepting generators or strings here would make rendering
+        consume plugin-owned state or split a contribution into characters.
+        """
+        now = time.monotonic()
+        cached_at = getattr(self, "_status_bar_plugin_values_cached_at", None)
+        if cached_at is not None and now - cached_at < self._STATUS_BAR_PLUGIN_CACHE_TTL:
+            return list(getattr(self, "_status_bar_plugin_values_cache", ()))
+
+        normalized: List[str] = []
+        try:
+            from hermes_cli.plugins import invoke_hook
+
+            # Plugins receive an isolated mapping: the renderer continues to
+            # read the authoritative snapshot after callbacks return.
+            values = invoke_hook("on_status_bar_render", snapshot=dict(snapshot))
+            if isinstance(values, list):
+                for value in values:
+                    try:
+                        # Hook callbacks are allowed to expose compact scalar
+                        # state without formatting it themselves. Falsey
+                        # values are omissions; truthy values are stringified
+                        # independently so one malformed contribution cannot
+                        # discard healthy siblings.
+                        if not value:
+                            continue
+                        display_value = re.sub(
+                            r"[\x00-\x1f\x7f-\x9f]", " ", str(value)
+                        ).strip()
+                        if display_value:
+                            normalized.append(display_value)
+                    except Exception:
+                        # Keep healthy contributions if one plugin-owned value
+                        # behaves unexpectedly during normalization.
+                        continue
+        except Exception:
+            # Rendering the footer must remain available even when plugin
+            # lookup or dispatch fails. Caching this empty result also backs
+            # off persistently failing hooks until the next refresh window.
+            normalized = []
+
+        self._status_bar_plugin_values_cache = tuple(normalized)
+        self._status_bar_plugin_values_cached_at = now
+        return normalized
+
     def _build_status_bar_text(self, width: Optional[int] = None) -> str:
         """Return a compact one-line session status string for the TUI footer."""
         try:
             snapshot = self._get_status_bar_snapshot()
             if width is None:
                 width = self._get_tui_terminal_width()
+            plugin_values = self._get_status_bar_plugin_values(snapshot)
             percent = snapshot["context_percent"]
             percent_label = f"{percent}%" if percent is not None else "--"
             duration_label = snapshot["duration"]
 
             yolo_active = self._is_session_yolo_active()
             if width < 52:
-                text = f"⚕ {snapshot['model_short']} · {duration_label}"
+                parts = [f"⚕ {snapshot['model_short']}", duration_label]
                 if yolo_active:
-                    text += " · ⚠ YOLO"
-                return self._trim_status_bar_text(text, width)
+                    parts.append("⚠ YOLO")
+                parts.extend(plugin_values)
+                return self._trim_status_bar_text(" · ".join(parts), width)
             if width < 76:
                 parts = [f"⚕ {snapshot['model_short']}", percent_label]
                 compressions = snapshot.get("compressions", 0)
@@ -5093,6 +5149,7 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 parts.append(duration_label)
                 if yolo_active:
                     parts.append("⚠ YOLO")
+                parts.extend(plugin_values)
                 return self._trim_status_bar_text(" · ".join(parts), width)
 
             if snapshot["context_length"]:
@@ -5124,21 +5181,31 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 parts.append(idle_since)
             if yolo_active:
                 parts.append("⚠ YOLO")
+            parts.extend(plugin_values)
             return self._trim_status_bar_text(" │ ".join(parts), width)
         except Exception:
-            return f"⚕ {self.model if getattr(self, 'model', None) else 'Hermes'}"
+            agent = getattr(self, "agent", None)
+            model_name = (
+                getattr(agent, "model", None)
+                or getattr(self, "model", None)
+                or "Hermes"
+            )
+            fallback = f"⚕ {model_name}"
+            if width is not None:
+                fallback = self._trim_status_bar_text(fallback, width)
+            return fallback
 
     def _get_status_bar_fragments(self):
         if not self._status_bar_visible or getattr(self, '_model_picker_state', None):
             return []
+        width: Optional[int] = None
         try:
-            snapshot = self._get_status_bar_snapshot()
-            # Use prompt_toolkit's own terminal width when running inside the
-            # TUI — shutil.get_terminal_size() can return stale or fallback
-            # values (especially on SSH) that differ from what prompt_toolkit
-            # actually renders, causing the fragments to overflow to a second
-            # line and produce duplicated status bar rows over long sessions.
+            # Resolve the live width before any snapshot or plugin work that can
+            # fail. prompt_toolkit's width can differ from shutil on SSH, and
+            # the exception fallback must obey the same one-row bound.
             width = self._get_tui_terminal_width()
+            snapshot = self._get_status_bar_snapshot()
+            plugin_values = self._get_status_bar_plugin_values(snapshot)
             duration_label = snapshot["duration"]
             yolo_active = self._is_session_yolo_active()
 
@@ -5152,7 +5219,6 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 if yolo_active:
                     frags.append(("class:status-bar-dim", " · "))
                     frags.append(("class:status-bar-yolo", "⚠ YOLO"))
-                frags.append(("class:status-bar", " "))
             else:
                 percent = snapshot["context_percent"]
                 percent_label = f"{percent}%" if percent is not None else "--"
@@ -5186,7 +5252,6 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     if yolo_active:
                         frags.append(("class:status-bar-dim", " · "))
                         frags.append(("class:status-bar-yolo", "⚠ YOLO"))
-                    frags.append(("class:status-bar", " "))
                 else:
                     if snapshot["context_length"]:
                         ctx_total = _format_context_length(snapshot["context_length"])
@@ -5239,7 +5304,12 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                     if yolo_active:
                         frags.append(("class:status-bar-dim", " │ "))
                         frags.append(("class:status-bar-yolo", "⚠ YOLO"))
-                    frags.append(("class:status-bar", " "))
+
+            plugin_separator = " · " if width < 76 else " │ "
+            for plugin_value in plugin_values:
+                frags.append(("class:status-bar-dim", plugin_separator))
+                frags.append(("class:status-bar", plugin_value))
+            frags.append(("class:status-bar", " "))
 
             total_width = sum(self._status_bar_display_width(text) for _, text in frags)
             if total_width > width:
@@ -5248,7 +5318,14 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
                 return [("class:status-bar", trimmed)]
             return frags
         except Exception:
-            return [("class:status-bar", f" {self._build_status_bar_text()} ")]
+            # Preserve the full text-renderer fallback. Plugin values are
+            # cached by _get_status_bar_plugin_values(), so delegating after a
+            # fragment-only failure does not redispatch callbacks in the same
+            # render.
+            fallback_width = width if width is not None else 80
+            fallback = f" {self._build_status_bar_text(width=fallback_width)} "
+            fallback = self._trim_status_bar_text(fallback, fallback_width)
+            return [("class:status-bar", fallback)]
 
     def _normalize_model_for_provider(self, resolved_provider: str) -> bool:
         """Normalize provider-specific model IDs and routing."""
