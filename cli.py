@@ -567,6 +567,41 @@ def load_cli_config() -> Dict[str, Any]:
         except Exception as e:
             logger.warning("Failed to load cli-config.yaml: %s", e)
 
+    # Merge profile config on top so per-profile overrides win over the
+    # root config.  Profile config path: {HERMES_HOME}/profiles/{PROFILE}/config.yaml
+    profile_name = os.environ.get("HERMES_PROFILE") or os.environ.get("HERMES_PROFILE_NAME")
+    if profile_name and not ignore_user_config:
+        profile_config_path = _hermes_home / "profiles" / profile_name / "config.yaml"
+        if profile_config_path.exists():
+            try:
+                with open(profile_config_path, "r", encoding="utf-8") as f:
+                    from hermes_cli.config import _normalize_root_model_keys
+                    profile_config = _normalize_root_model_keys(fast_safe_load(f) or {})
+                # Deep merge: profile config values override root config values
+                for key in defaults:
+                    if key == "model":
+                        continue  # model handled below
+                    if key in profile_config:
+                        if isinstance(defaults[key], dict) and profile_config[key] is None:
+                            continue
+                        if isinstance(defaults[key], dict) and isinstance(profile_config[key], dict):
+                            defaults[key].update(profile_config[key])
+                        else:
+                            defaults[key] = profile_config[key]
+                # Carry over profile-only keys
+                for key in profile_config:
+                    if key not in defaults and key != "model":
+                        defaults[key] = profile_config[key]
+                # Model: allow profile to override the default model
+                if isinstance(profile_config.get("model"), str):
+                    defaults["model"]["default"] = profile_config["model"]
+                elif isinstance(profile_config.get("model"), dict):
+                    defaults["model"].update(profile_config["model"])
+                    if "model" in profile_config["model"] and "default" not in profile_config["model"]:
+                        defaults["model"]["default"] = profile_config["model"]["model"]
+            except Exception as e:
+                logger.warning("Failed to load profile config %s: %s", profile_config_path, e)
+
     # Expand ${ENV_VAR} references in config values before bridging to env vars.
     from hermes_cli.config import _expand_env_vars
     defaults = _expand_env_vars(defaults)

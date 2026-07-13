@@ -248,3 +248,100 @@ class TestArgparseFlagsRegistered:
         src = inspect.getsource(hm)
         assert "HERMES_IGNORE_USER_CONFIG" in src
         assert "HERMES_IGNORE_RULES" in src
+
+
+class TestProfileConfigMerge:
+    """``load_cli_config()`` must merge profile config with highest priority.
+
+    Profile config at ``<hermes_home>/profiles/<name>/config.yaml`` overrides
+    root config values, and profile-only keys are carried over.
+    Priority: profile > root > built-in defaults.
+    """
+
+    def _reload_cli(self, monkeypatch, tmp_path):
+        import cli
+        monkeypatch.setattr(cli, "_hermes_home", tmp_path)
+        return cli.load_cli_config
+
+    def test_profile_overrides_root(self, tmp_path, monkeypatch):
+        """Profile display.editor_auto_submit overrides root default."""
+        root_yaml = textwrap.dedent("""\
+            display:
+              compact: true
+              bell_on_complete: true
+            """).lstrip()
+        (tmp_path / "config.yaml").write_text(root_yaml)
+
+        profile_dir = tmp_path / "profiles" / "test"
+        profile_dir.mkdir(parents=True)
+        profile_yaml = textwrap.dedent("""\
+            display:
+              editor_auto_submit: false
+              compact: false
+            """).lstrip()
+        (profile_dir / "config.yaml").write_text(profile_yaml)
+
+        monkeypatch.setenv("HERMES_PROFILE", "test")
+        load_cli_config = self._reload_cli(monkeypatch, tmp_path)
+
+        cfg = load_cli_config()
+
+        # Profile override wins over root
+        assert cfg["display"]["compact"] is False, "profile should override root compact"
+        # Root-only key preserved
+        assert cfg["display"]["bell_on_complete"] is True, "root-only key should survive"
+        # Profile-only key carried over
+        assert cfg["display"]["editor_auto_submit"] is False, "profile-only key should appear"
+
+    def test_profile_only_keys_survive(self, tmp_path, monkeypatch):
+        """Keys that exist only in profile config are carried over."""
+        (tmp_path / "config.yaml").write_text("display:\n  compact: true\n")
+
+        profile_dir = tmp_path / "profiles" / "custom"
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text("custom_section:\n  key: value\n")
+
+        monkeypatch.setenv("HERMES_PROFILE", "custom")
+        load_cli_config = self._reload_cli(monkeypatch, tmp_path)
+
+        cfg = load_cli_config()
+        assert cfg["custom_section"] == {"key": "value"}
+
+    def test_profile_skipped_when_flag_set(self, tmp_path, monkeypatch):
+        """HERMES_IGNORE_USER_CONFIG=1 skips profile config too."""
+        # Use a sentinel key that cannot appear from built-in defaults
+        root_yaml = textwrap.dedent("""\
+            agent:
+              sentinel_root: root_value
+            """).lstrip()
+        (tmp_path / "config.yaml").write_text(root_yaml)
+
+        profile_dir = tmp_path / "profiles" / "flagged"
+        profile_dir.mkdir(parents=True)
+        profile_yaml = textwrap.dedent("""\
+            agent:
+              sentinel_profile: profile_value
+            """).lstrip()
+        (profile_dir / "config.yaml").write_text(profile_yaml)
+
+        monkeypatch.setenv("HERMES_PROFILE", "flagged")
+        monkeypatch.setenv("HERMES_IGNORE_USER_CONFIG", "1")
+        load_cli_config = self._reload_cli(monkeypatch, tmp_path)
+
+        cfg = load_cli_config()
+        # Both root and profile are skipped — sentinels must not appear
+        assert "sentinel_root" not in cfg.get("agent", {}), (
+            "root config must be skipped when ignore flag is set"
+        )
+        assert "sentinel_profile" not in cfg.get("agent", {}), (
+            "profile config must also be skipped when ignore flag is set"
+        )
+
+    def test_no_profile_env_does_nothing(self, tmp_path, monkeypatch):
+        """When HERMES_PROFILE is unset, profile merge is skipped silently."""
+        (tmp_path / "config.yaml").write_text("display:\n  compact: false\n")
+        monkeypatch.delenv("HERMES_PROFILE", raising=False)
+
+        load_cli_config = self._reload_cli(monkeypatch, tmp_path)
+        cfg = load_cli_config()
+        assert cfg["display"]["compact"] is False
