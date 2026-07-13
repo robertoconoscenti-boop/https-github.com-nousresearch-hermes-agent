@@ -459,6 +459,20 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
             except Exception:
                 block_message = None
 
+            # Plan-mode dispatch guard (fail-closed): block mutating tools while
+            # the session is planning / awaiting approval. See hermes_cli/plan_mode.
+            _plan_block = None
+            if block_message is None:
+                try:
+                    from hermes_cli.plan_mode import tool_block_reason as _plan_block_reason
+                    _plan_block = _plan_block_reason(
+                        getattr(agent, "session_id", "") or "",
+                        function_name,
+                        function_args,
+                    )
+                except Exception:
+                    _plan_block = None
+
             if block_message is not None:
                 block_result = json.dumps({"error": block_message}, ensure_ascii=False)
                 _emit_terminal_post_tool_call(
@@ -471,6 +485,20 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
                     status="blocked",
                     error_type="plugin_block",
                     error_message=block_message,
+                    middleware_trace=list(middleware_trace),
+                )
+            elif _plan_block is not None:
+                block_result = json.dumps({"error": _plan_block}, ensure_ascii=False)
+                _emit_terminal_post_tool_call(
+                    agent,
+                    function_name=function_name,
+                    function_args=function_args,
+                    result=block_result,
+                    effective_task_id=effective_task_id,
+                    tool_call_id=getattr(tool_call, "id", "") or "",
+                    status="blocked",
+                    error_type="plan_mode_block",
+                    error_message=_plan_block,
                     middleware_trace=list(middleware_trace),
                 )
             else:
@@ -1117,6 +1145,22 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             except Exception:
                 pass
 
+            # Plan-mode dispatch guard (fail-closed): block mutating tools while
+            # the session is planning / awaiting approval. See hermes_cli/plan_mode.
+            if _block_msg is None:
+                try:
+                    from hermes_cli.plan_mode import tool_block_reason as _plan_block_reason
+                    _plan_reason = _plan_block_reason(
+                        getattr(agent, "session_id", "") or "",
+                        function_name,
+                        function_args,
+                    )
+                    if _plan_reason is not None:
+                        _block_msg = _plan_reason
+                        _block_error_type = "plan_mode_block"
+                except Exception:
+                    pass
+
         _guardrail_block_decision: ToolGuardrailDecision | None = None
         if _block_msg is None:
             guardrail_decision = agent._tool_guardrails.before_call(function_name, function_args)
@@ -1337,6 +1381,31 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
             tool_duration = time.time() - tool_start_time
             if agent._should_emit_quiet_tool_messages():
                 agent._vprint(f"  {_get_cute_tool_message_impl('clarify', function_args, tool_duration, result=function_result)}")
+        elif function_name == "plan_ready":
+            # Plan-mode approval rides the clarify callback, exactly like the
+            # clarify tool above. The sequential executor dispatches inline (it
+            # does NOT go through agent_runtime_helpers.invoke_tool), so the
+            # plan_ready branch must be wired here too or the registry handler
+            # runs with callback=None (interactive CLI regression).
+            def _execute(next_args: dict) -> Any:
+                from tools.plan_ready_tool import plan_ready_tool as _plan_ready_tool
+                return _plan_ready_tool(
+                    session_id=agent.session_id or "",
+                    plan_path=next_args.get("plan_path"),
+                    summary=next_args.get("summary"),
+                    callback=agent.clarify_callback,
+                )
+            function_result, function_args = _run_agent_tool_execution_middleware(
+                agent,
+                function_name=function_name,
+                function_args=function_args,
+                effective_task_id=effective_task_id,
+                tool_call_id=getattr(tool_call, "id", "") or "",
+                execute=_execute,
+            )
+            tool_duration = time.time() - tool_start_time
+            if agent._should_emit_quiet_tool_messages():
+                agent._vprint(f"  {_get_cute_tool_message_impl('plan_ready', function_args, tool_duration, result=function_result)}")
         elif function_name == "read_terminal":
             def _execute(next_args: dict) -> Any:
                 from tools.read_terminal_tool import read_terminal_tool as _read_terminal_tool
