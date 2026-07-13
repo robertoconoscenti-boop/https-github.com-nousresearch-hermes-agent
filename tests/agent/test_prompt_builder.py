@@ -415,6 +415,39 @@ class TestBuildSkillsSystemPrompt:
         assert "Debug Python scripts" in result
         assert "available_skills" in result
 
+    def test_guidance_loads_only_directly_triggered_skills_router_first(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skill = tmp_path / "skills" / "coding" / "router"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: router\ndescription: Route explicit coding-agent tasks\n---\n"
+        )
+
+        result = build_skills_system_prompt()
+
+        assert "smallest directly triggered set" in result
+        assert "router first" in result
+        assert "topical overlap" in result
+        assert "even partially relevant" not in result
+        assert "Err on the side of loading" not in result
+
+    def test_omits_skill_index_when_skill_view_is_unavailable(
+        self, monkeypatch, tmp_path
+    ):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        skill = tmp_path / "skills" / "coding" / "python-debug"
+        skill.mkdir(parents=True)
+        (skill / "SKILL.md").write_text(
+            "---\nname: python-debug\ndescription: Debug Python scripts\n---\n"
+        )
+
+        assert build_skills_system_prompt(available_tools={"web_search"}) == ""
+        assert "python-debug" in build_skills_system_prompt(
+            available_tools={"skill_view"}
+        )
+
     def test_deduplicates_skills(self, monkeypatch, tmp_path):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))
         cat_dir = tmp_path / "skills" / "tools"
@@ -1430,7 +1463,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: duckduckgo\ndescription: Free web search\nmetadata:\n  hermes:\n    fallback_for_toolsets: [web]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets={"web"},
         )
         assert "duckduckgo" not in result
@@ -1443,7 +1476,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: duckduckgo\ndescription: Free web search\nmetadata:\n  hermes:\n    fallback_for_toolsets: [web]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "duckduckgo" in result
@@ -1456,7 +1489,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: openhue\ndescription: Hue lights\nmetadata:\n  hermes:\n    requires_toolsets: [terminal]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "openhue" not in result
@@ -1469,7 +1502,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: openhue\ndescription: Hue lights\nmetadata:\n  hermes:\n    requires_toolsets: [terminal]\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets={"terminal"},
         )
         assert "openhue" in result
@@ -1482,7 +1515,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: notes\ndescription: Take notes\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "notes" in result
@@ -1508,7 +1541,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: safe-skill\ndescription: Survives null metadata\nmetadata:\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "safe-skill" in result
@@ -1522,7 +1555,7 @@ class TestBuildSkillsSystemPromptConditional:
             "---\nname: nested-null\ndescription: Null hermes key\nmetadata:\n  hermes:\n---\n"
         )
         result = build_skills_system_prompt(
-            available_tools=set(),
+            available_tools={"skill_view"},
             available_toolsets=set(),
         )
         assert "nested-null" in result
