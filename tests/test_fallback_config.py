@@ -42,38 +42,61 @@ class TestIterFallbackEntriesDicts:
 
 
 class TestIterFallbackEntriesStrings:
-    """The desktop settings field persists ``provider:model`` strings."""
+    """The desktop settings field persists ``provider:model`` strings.
+
+    String coercion is opt-in via ``allow_strings`` (only ``fallback_providers``
+    enables it), so these direct-helper cases pass the flag explicitly.
+    """
 
     def test_simple_provider_model_string(self):
-        assert _iter_fallback_entries(["openrouter:anthropic/claude-3.5"]) == [
-            {"provider": "openrouter", "model": "anthropic/claude-3.5"}
-        ]
+        assert _iter_fallback_entries(
+            ["openrouter:anthropic/claude-3.5"], allow_strings=True
+        ) == [{"provider": "openrouter", "model": "anthropic/claude-3.5"}]
 
     def test_qualified_custom_provider_keeps_full_provider(self):
-        # The provider itself contains a colon -> split on the LAST colon so the
-        # qualified custom endpoint id survives intact.
-        assert _iter_fallback_entries(["custom:my-endpoint:claude-sonnet-4.6"]) == [
-            {"provider": "custom:my-endpoint", "model": "claude-sonnet-4.6"}
-        ]
+        # custom:<name>:<model> is special-cased so the qualified custom
+        # endpoint id keeps its "custom:<name>" prefix.
+        assert _iter_fallback_entries(
+            ["custom:my-endpoint:claude-sonnet-4.6"], allow_strings=True
+        ) == [{"provider": "custom:my-endpoint", "model": "claude-sonnet-4.6"}]
+
+    def test_model_id_with_colon_suffix_keeps_full_model(self):
+        # First-colon split: the model half may itself contain colons
+        # (e.g. an Ollama Cloud size suffix), which must survive intact rather
+        # than being swallowed by a last-colon split.
+        assert _iter_fallback_entries(
+            ["ollama-cloud:nemotron-3-nano:30b"], allow_strings=True
+        ) == [{"provider": "ollama-cloud", "model": "nemotron-3-nano:30b"}]
+
+    def test_openrouter_free_suffix_keeps_full_model(self):
+        assert _iter_fallback_entries(
+            ["openrouter:qwen/qwen3.6-plus:free"], allow_strings=True
+        ) == [{"provider": "openrouter", "model": "qwen/qwen3.6-plus:free"}]
 
     def test_whitespace_is_trimmed(self):
-        assert _iter_fallback_entries([" openai : gpt-5.2 "]) == [
+        assert _iter_fallback_entries([" openai : gpt-5.2 "], allow_strings=True) == [
             {"provider": "openai", "model": "gpt-5.2"}
         ]
 
     def test_bare_model_without_provider_is_skipped(self):
         # No colon -> the provider can't be inferred -> dropped, matching the
         # "provider:model" contract advertised by the field's help text.
-        assert _iter_fallback_entries(["gpt-5.2"]) == []
+        assert _iter_fallback_entries(["gpt-5.2"], allow_strings=True) == []
 
     def test_top_level_string(self):
-        assert _iter_fallback_entries("custom:m1") == [
+        assert _iter_fallback_entries("custom:m1", allow_strings=True) == [
             {"provider": "custom", "model": "m1"}
         ]
 
+    def test_strings_dropped_when_not_allowed(self):
+        # Default (allow_strings=False) is used for the dict-only fallback_model
+        # key -- strings must be ignored there.
+        assert _iter_fallback_entries(["a:m1"]) == []
+        assert _iter_fallback_entries("a:m1") == []
+
     def test_mixed_strings_and_dicts(self):
         raw = ["a:m1", {"provider": "b", "model": "m2"}]
-        out = _iter_fallback_entries(raw)
+        out = _iter_fallback_entries(raw, allow_strings=True)
         assert [(e["provider"], e["model"]) for e in out] == [("a", "m1"), ("b", "m2")]
 
 
@@ -92,6 +115,21 @@ class TestGetFallbackChain:
             ("custom:llmhub", "claude-sonnet-4.6"),
             ("openai", "gpt-5.2"),
         ]
+
+    def test_colon_suffix_model_string_participates(self):
+        # First-colon split end to end: an Ollama Cloud size suffix survives.
+        cfg = {"fallback_providers": ["ollama-cloud:nemotron-3-nano:30b"]}
+        chain = get_fallback_chain(cfg)
+        assert [(e["provider"], e["model"]) for e in chain] == [
+            ("ollama-cloud", "nemotron-3-nano:30b"),
+        ]
+
+    def test_string_fallback_model_is_not_coerced(self):
+        # fallback_model is dict-only (documented + validated). A bare string
+        # there must NOT be coerced -- string coercion is scoped to the
+        # fallback_providers desktop list field.
+        cfg = {"fallback_model": "openai:gpt-5.2"}
+        assert get_fallback_chain(cfg) == []
 
     def test_providers_stay_before_legacy_fallback_model(self):
         cfg = {
