@@ -19,6 +19,11 @@ import pytest
 from hermes_cli import model_switch
 
 
+@pytest.fixture(autouse=True)
+def _default_no_picker_allowlist(monkeypatch):
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {})
+
+
 def _make_provider(slug, name=None, models=None, *, is_current=False,
                    is_user_defined=False, source="built-in", api_url=None):
     """Build a dict shaped like ``list_authenticated_providers`` output."""
@@ -107,6 +112,51 @@ def test_non_openrouter_rows_passed_through_unchanged(monkeypatch):
     assert [p["slug"] for p in result] == ["anthropic", "gemini"]
     assert result[0]["models"] == ["claude-sonnet-4-6", "claude-opus-4-7"]
     assert result[1]["models"] == ["gemini-3-flash-preview"]
+
+
+def test_picker_allowlist_hides_disallowed_authenticated_providers(monkeypatch):
+    """Configured picker allowlist hides otherwise authenticated providers."""
+    base = [
+        _make_provider("anthropic", models=["claude-sonnet-4-6"]),
+        _make_provider("nous", models=["Hermes-4-70B"]),
+        _make_provider("openrouter", models=["openai/gpt-5.4"]),
+    ]
+
+    monkeypatch.setattr(model_switch, "list_authenticated_providers",
+                        lambda **kw: list(base))
+    monkeypatch.setattr("hermes_cli.config.load_config", lambda: {
+        "model_picker": {
+            "allowed_providers": ["nous", "openrouter"],
+        },
+    })
+    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models",
+                        lambda *a, **kw: [("openai/gpt-5.4", "recommended")])
+
+    result = model_switch.list_picker_providers(max_models=50)
+
+    assert [p["slug"] for p in result] == ["nous", "openrouter"]
+    assert "anthropic" not in {p["slug"] for p in result}
+
+
+def test_picker_allowlist_fail_open_on_config_error(monkeypatch):
+    """Unreadable picker config must not break provider display."""
+    base = [
+        _make_provider("anthropic", models=["claude-sonnet-4-6"]),
+        _make_provider("nous", models=["Hermes-4-70B"]),
+    ]
+
+    def _raise():
+        raise RuntimeError("config unavailable")
+
+    monkeypatch.setattr(model_switch, "list_authenticated_providers",
+                        lambda **kw: list(base))
+    monkeypatch.setattr("hermes_cli.config.load_config", _raise)
+    monkeypatch.setattr("hermes_cli.models.fetch_openrouter_models",
+                        lambda *a, **kw: pytest.fail("should not be called"))
+
+    result = model_switch.list_picker_providers(max_models=50)
+
+    assert [p["slug"] for p in result] == ["anthropic", "nous"]
 
 
 def test_include_moa_adds_virtual_provider_with_named_presets(monkeypatch):
