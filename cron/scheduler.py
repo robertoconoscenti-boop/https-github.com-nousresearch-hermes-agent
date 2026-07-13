@@ -2615,14 +2615,12 @@ def run_job(
     # ---------------------------------------------------------------
     from run_agent import AIAgent
 
-    # Initialize SQLite session store so cron job messages are persisted
-    # and discoverable via session_search (same pattern as gateway/run.py).
+    # The SQLite session store is constructed later, inside the try/finally
+    # below, so its connection is always closed. Constructing it here leaked an
+    # open connection on every wake-gate/skip early return (fd exhaustion ->
+    # EMFILE, the same failure mode as #10200), because those returns fire
+    # before the finally that closes it.
     _session_db = None
-    try:
-        from hermes_state import SessionDB
-        _session_db = SessionDB()
-    except Exception as e:
-        logger.debug("Job '%s': SQLite session store not available: %s", job.get("id", "?"), e)
 
     # Wake-gate: if this job has a pre-check script, run it BEFORE building
     # the prompt so a ``{"wakeAgent": false}`` response can short-circuit
@@ -2769,6 +2767,18 @@ def run_job(
     # (every future job blocks on acquire_*); a leaked reader blocks all
     # future writers.  Acquire itself can't leak (it either blocks or returns).
     try:
+        # Initialize SQLite session store so cron job messages are persisted
+        # and discoverable via session_search (same pattern as gateway/run.py).
+        # Constructed here, inside the try, so the finally below always closes
+        # it and no early return above can leak the connection.
+        try:
+            from hermes_state import SessionDB
+            _session_db = SessionDB()
+        except Exception as e:
+            logger.debug(
+                "Job '%s': SQLite session store not available: %s", job.get("id", "?"), e
+            )
+
         if _job_workdir:
             os.environ["TERMINAL_CWD"] = _job_workdir
             logger.info("Job '%s': using workdir %s", job_id, _job_workdir)
