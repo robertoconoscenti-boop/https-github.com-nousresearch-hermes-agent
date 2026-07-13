@@ -291,6 +291,17 @@ def build_turn_context(
     # user-initiated; tool-loop follow-ups revert to "agent" (#3040).
     agent._is_user_initiated_turn = True
 
+    # ── Periodic deterministic pruning (if enabled via context engine) ──
+    # Run cheap pruning passes periodically to keep context lean before
+    # the preflight compression check.
+    if agent.compression_enabled and hasattr(agent.context_compressor, "maybe_run_periodic_prune"):
+        try:
+            pruned = agent.context_compressor.maybe_run_periodic_prune(messages)
+            if pruned is not None:
+                messages = pruned
+        except Exception as e:
+            logger.debug("Periodic pruning failed: %s", e)
+
     # Reset the streaming context scrubber at the top of each turn.
     scrubber = getattr(agent, "_stream_context_scrubber", None)
     if scrubber is not None:

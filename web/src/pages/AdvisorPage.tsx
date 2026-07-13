@@ -61,26 +61,23 @@ export default function AdvisorPage() {
   const [showSystemPrompt, setShowSystemPrompt] = useState(false);
   const [showExecutorGuidance, setShowExecutorGuidance] = useState(false);
 
-  // Load advisor config from /api/model/auxiliary
+  // Load advisor config from /api/advisor/config
   const loadConfig = async () => {
     try {
-      const resp = await api.getAuxiliaryModels();
-      // find advisor in the tasks array
-      const advisor = resp.tasks?.find((t: any) => t.task === "advisor") || {};
-
+      const resp = await api.getAdvisorConfig();
       setConfig({
-        provider: (advisor as any).provider || "nvidia",
-        model: (advisor as any).model || "glm-5.2",
-        base_url: (advisor as any).base_url || "",
-        api_key: "", // not returned by API
-        timeout: 120,
-        extra_body: {},
+        provider: resp.provider || "nvidia",
+        model: resp.model || "glm-5.2",
+        base_url: resp.base_url || "",
+        api_key: resp.api_key || "", // masked from backend
+        timeout: resp.timeout ?? 120,
+        extra_body: resp.extra_body || {},
         system_prompt: "",
-        temperature: 0.7,
-        max_tokens: 0,
-        visible_advice: true,
-        max_retries: 5,
-        retry_base_delay: 20.0,
+        temperature: resp.temperature ?? 0.7,
+        max_tokens: resp.max_tokens ?? 0,
+        visible_advice: resp.visible_advice ?? true,
+        max_retries: resp.max_retries ?? 5,
+        retry_base_delay: resp.retry_base_delay ?? 20.0,
       });
     } catch (e) {
       showToast("Failed to load advisor config", "error");
@@ -115,13 +112,25 @@ export default function AdvisorPage() {
     if (!config) return;
     setSaving(true);
     try {
-      // Use the model set endpoint with scope=auxiliary, task=advisor
-      await api.setModelAssignment({
-        scope: "auxiliary",
-        task: "advisor",
+      // Send the full config object — the dedicated /api/advisor/config
+      // endpoint persists all fields, not just provider+model.
+      // For api_key: if it contains "***" (masked from GET), omit it
+      // so the backend leaves the stored key unchanged.
+      const apiKeyToSend =
+        config.api_key && !config.api_key.includes("***") ? config.api_key : undefined;
+
+      await api.setAdvisorConfig({
         provider: config.provider,
         model: config.model,
         base_url: config.base_url,
+        api_key: apiKeyToSend,
+        temperature: config.temperature,
+        max_tokens: config.max_tokens,
+        timeout: config.timeout,
+        max_retries: config.max_retries,
+        retry_base_delay: config.retry_base_delay,
+        visible_advice: config.visible_advice,
+        extra_body: config.extra_body,
       });
       showToast("Advisor config saved", "success");
     } catch (e: unknown) {

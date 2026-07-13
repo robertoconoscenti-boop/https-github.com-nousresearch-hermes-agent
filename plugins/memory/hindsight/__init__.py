@@ -1052,6 +1052,9 @@ class HindsightMemoryProvider(MemoryProvider):
                 }
                 if current_base_url:
                     daemon_config["llm_base_url"] = current_base_url
+                # Force CPU for local models to avoid CUDA kernel mismatch
+                daemon_config["HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU"] = "1"
+                daemon_config["HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU"] = "1"
                 
                 idle_timeout = _parse_int_setting(
                     self._config.get("idle_timeout")
@@ -1065,13 +1068,28 @@ class HindsightMemoryProvider(MemoryProvider):
                 
                 logger.debug("Starting Hindsight embedded daemon (profile=%s, provider=%s)", profile, daemon_provider)
                 
-                embed_manager = get_embed_manager()
-                if not embed_manager.ensure_running(daemon_config, profile):
-                    raise RuntimeError(f"Failed to start Hindsight embedded daemon for profile '{profile}'")
+                # Check if daemon is already running (e.g., via systemd) and connect directly
+                import urllib.request as _urllib_req
+                _default_local_url = f"http://127.0.0.1:{9177}"
+                _daemon_already_running = False
+                try:
+                    _health_resp = _urllib_req.urlopen(f"{_default_local_url}/health", timeout=3)
+                    _health_data = json.loads(_health_resp.read())
+                    if _health_data.get("database") == "connected":
+                        _daemon_already_running = True
+                        logger.debug("Hindsight daemon already running at %s, connecting directly", _default_local_url)
+                except Exception:
+                    pass
                 
-                # Get the local daemon URL and create a cloud client pointing to it
-                local_url = embed_manager.get_url(profile)
-                logger.debug("Hindsight embedded daemon running at %s", local_url)
+                if _daemon_already_running:
+                    local_url = _default_local_url
+                else:
+                    # Start daemon via DaemonEmbedManager
+                    embed_manager = get_embed_manager()
+                    if not embed_manager.ensure_running(daemon_config, profile):
+                        raise RuntimeError(f"Failed to start Hindsight embedded daemon for profile '{profile}'")
+                    local_url = embed_manager.get_url(profile)
+                    logger.debug("Hindsight embedded daemon running at %s", local_url)
                 
                 timeout = self._timeout or _DEFAULT_TIMEOUT
                 kwargs = {"base_url": local_url, "timeout": float(timeout)}
@@ -1081,8 +1099,9 @@ class HindsightMemoryProvider(MemoryProvider):
                 self._client = Hindsight(**kwargs)
                 
                 # Store embed_manager reference for daemon lifecycle management
-                self._client._embed_manager = embed_manager
-                self._client._embed_profile = profile
+                if not _daemon_already_running:
+                    self._client._embed_manager = embed_manager
+                    self._client._embed_profile = profile
             else:
                 _ensure_cloud_client_dependency()
                 from hindsight_client import Hindsight

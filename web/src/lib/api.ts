@@ -555,7 +555,22 @@ export const api = {
       },
     ),
   // Advisor endpoints
-  getAdvisorConfig: () => fetchJSON<AdvisorConfigResponse>("/api/model/auxiliary"),
+  getAdvisorConfig: (profile = getManagementProfile()) =>
+    fetchJSON<AdvisorConfigResponse>(
+      appendProfileParam("/api/advisor/config", profile),
+    ),
+  setAdvisorConfig: (
+    body: Partial<AdvisorConfigResponse>,
+    profile = getManagementProfile(),
+  ) =>
+    fetchJSON<{ ok: boolean }>(
+      appendProfileParam("/api/advisor/config", profile),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    ),
   getAdvisorPrompts: () => fetchJSON<AdvisorPromptsResponse>("/api/advisor/prompts"),
   saveAdvisorPrompts: (body: AdvisorPromptsResponse) =>
     fetchJSON<{ ok: boolean }>("/api/advisor/prompts", {
