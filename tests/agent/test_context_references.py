@@ -331,7 +331,14 @@ def test_defaults_allowed_root_to_cwd(tmp_path: Path):
 async def test_blocks_sensitive_home_and_hermes_paths(tmp_path: Path, monkeypatch):
     from agent.context_references import preprocess_context_references_async
 
+    # Pin USERPROFILE + clear HOMEDRIVE/HOMEPATH on Windows so ~ resolves to
+    # tmp_path (HOME alone is ignored by os.path.expanduser on Windows).
+    # Without this the SSH-key guard silently checks the real user profile
+    # instead of the test fixture. See #49118.
     monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
     monkeypatch.setenv("HERMES_HOME", str(tmp_path / ".hermes"))
 
     hermes_env = tmp_path / ".hermes" / ".env"
