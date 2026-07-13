@@ -571,6 +571,8 @@ export interface CronJobCreatePayload {
   name?: string
   prompt: string
   schedule: string
+  no_agent?: boolean
+  script?: string | null
 }
 
 export interface CronJobSchedule {
@@ -585,6 +587,8 @@ export interface CronJobUpdates {
   name?: string
   prompt?: string
   schedule?: string
+  no_agent?: boolean
+  script?: string | null
 }
 
 export interface ProfileCreatePayload {
