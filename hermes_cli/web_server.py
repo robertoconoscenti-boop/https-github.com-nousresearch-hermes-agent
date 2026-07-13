@@ -716,6 +716,10 @@ _SCHEMA_OVERRIDES: Dict[str, Dict[str, Any]] = {
             "not writable."
         ),
     },
+    "browser.headed": {
+        "type": "boolean",
+        "description": "Run browser in headed mode (visible window).  Enable to show a visible browser window via AGENT_BROWSER_HEADED.",
+    },
 }
 
 # Categories with fewer fields get merged into "general" to avoid tab sprawl.
