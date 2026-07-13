@@ -2423,10 +2423,11 @@ async def git_branch_switch_route(body: GitBranchSwitchBody):
 
 
 # Host TCP ports each port-binding gateway platform listens on, as
-# ``platform-name -> (config port key, adapter default)``.  Mirrors
-# ``_PORT_BINDING_PLATFORM_VALUES`` in gateway/run.py and each adapter's
-# DEFAULT_PORT / DEFAULT_WEBHOOK_PORT constant.  Used only for the dashboard's
-# gateway-topology readout — best-effort display data, not a bind source.
+# ``platform-name -> (config port key, adapter default)``.  Mirrors the
+# ``_PORT_BINDING_PLATFORM_VALUES`` classification in ``gateway/config`` and
+# each adapter's ``DEFAULT_PORT`` / ``DEFAULT_WEBHOOK_PORT`` constant.  Used
+# only for the dashboard's gateway-topology readout — best-effort display
+# data, not a bind source.
 _PORT_BINDING_PLATFORM_PORTS: Dict[str, Tuple[str, int]] = {
     "webhook": ("port", 8644),
     "api_server": ("port", 8642),
@@ -7875,6 +7876,40 @@ async def update_messaging_platform(
         raise HTTPException(
             status_code=404, detail=f"Unknown messaging platform: {platform_id}"
         )
+
+    # Guard: a port-binding platform (webhook / api_server / feishu / ...)
+    # cannot be enabled or configured on a *secondary* profile while the
+    # gateway runs with gateway.multiplex_profiles on — the default profile's
+    # single shared listener already serves every profile. The gateway rejects
+    # this topology as fatal at startup; rejecting here (before any .env or
+    # config.yaml write) keeps the dashboard/API from persisting a config that
+    # only fails on the next restart. Disabling/clearing an already-invalid
+    # setting stays allowed so users can recover. Uses the shared policy in
+    # gateway/config.py so the two checks cannot drift. See issue #62791.
+    effective_profile = (body.profile or profile or "default") or "default"
+    effective_profile = effective_profile.strip()
+    if effective_profile.lower() in ("", "current"):
+        effective_profile = "default"
+    _mutates_port_binding = (
+        body.enabled is True
+        or bool(body.env)
+        or bool(body.clear_env)
+    )
+    if _mutates_port_binding:
+        from gateway.config import port_binding_allowed_on_profile
+
+        if not port_binding_allowed_on_profile(platform_id, effective_profile):
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Cannot configure the port-binding platform "
+                    f"'{platform_id}' on profile '{effective_profile}' while "
+                    f"gateway.multiplex_profiles is enabled. Port-binding "
+                    f"channels must be configured only on the default profile "
+                    f"(they are served for every profile through the shared "
+                    f"listener). Disable or clear the setting to recover."
+                ),
+            )
 
     allowed_env = set(entry["env_vars"])
     try:
