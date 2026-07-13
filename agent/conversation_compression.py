@@ -635,6 +635,18 @@ def compress_context(
         except Exception:
             pass
 
+    # Pre-compression snapshot for the opt-in boundary review
+    # (memory.review_on_compression, #31597). Captured BEFORE compress() so
+    # the review sees the turns that are about to be summarized away — but
+    # spawned only after the abort / no-op guards below confirm this
+    # compression actually discards context, so an aborted or no-op
+    # compression never pays the review cost.
+    _boundary_review_snapshot = (
+        list(messages)
+        if getattr(agent, "_memory_review_on_compression", False)
+        else None
+    )
+
     try:
         compressed = agent.context_compressor.compress(messages, current_tokens=approx_tokens, focus_topic=focus_topic, force=force)
     except TypeError:
@@ -686,6 +698,17 @@ def compress_context(
             _existing_sp = agent._build_system_prompt(system_message)
         _release_lock()
         return messages, _existing_sp
+
+    # Compression is now committed to rewrite the transcript — this is the
+    # context-loss boundary the opt-in review exists for. Fires in BOTH
+    # in-place and rotation modes, and independently of session_db (the
+    # in-memory transcript is discarded either way).
+    if _boundary_review_snapshot is not None:
+        from agent.background_review import maybe_spawn_boundary_review
+
+        maybe_spawn_boundary_review(
+            agent, _boundary_review_snapshot, trigger="compression"
+        )
 
     try:
         summary_error = getattr(agent.context_compressor, "_last_summary_error", None)
