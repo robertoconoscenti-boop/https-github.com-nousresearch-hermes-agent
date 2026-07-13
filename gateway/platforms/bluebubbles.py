@@ -9,10 +9,12 @@ downloading from PR #4588 (YuhangLin).
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
+import time
 import uuid
 from collections import OrderedDict
 from datetime import datetime
@@ -69,7 +71,25 @@ _TAPBACK_REMOVED = {
 
 # Webhook event types that carry user messages
 _MESSAGE_EVENTS = {"new-message", "message", "updated-message"}
-
+# Subscribe to update events too, but classify receipt/status updates below
+# instead of treating them as conversational messages. This preserves
+# BlueBubbles delivery/read-receipt visibility without reintroducing duplicate
+# agent replies for metadata-only updated-message webhooks. The legacy
+# ``message`` event is accepted on inbound webhooks for compatibility, but is
+# not registered by default for new BlueBubbles webhook subscriptions.
+_DEFAULT_WEBHOOK_EVENTS = ["new-message", "updated-message"]
+_VALID_WEBHOOK_EVENTS = {
+    "new-message",
+    "message",
+    "updated-message",
+    "message-send-error",
+    "group-name-change",
+    "participant-added",
+    "participant-removed",
+}
+_DEDUP_TTL_SECONDS = 60.0
+_CONTENT_DEDUP_TTL_SECONDS = 3.0
+_DEDUP_MAX_ENTRIES = 1000
 # Log redaction patterns
 _PHONE_RE = re.compile(r"\+?\d{7,15}")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
@@ -106,6 +126,14 @@ def _normalize_server_url(raw: str) -> str:
     return value.rstrip("/")
 
 
+def _bool_setting(value: Any, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
 
 
 
@@ -140,7 +168,9 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         )
         if not str(self.webhook_path).startswith("/"):
             self.webhook_path = f"/{self.webhook_path}"
-        self.send_read_receipts = bool(extra.get("send_read_receipts", True))
+        self.send_read_receipts = _bool_setting(
+            extra.get("send_read_receipts"), default=True
+        )
         _require_mention = extra.get("require_mention")
         if _require_mention is None:
             _require_mention = os.getenv("BLUEBUBBLES_REQUIRE_MENTION")
@@ -155,6 +185,31 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self._private_api_enabled: Optional[bool] = None
         self._helper_connected: bool = False
         self._guid_cache: OrderedDict[str, str] = OrderedDict()
+        self.webhook_events = self._configured_webhook_events(extra)
+        self.typing_indicators = _bool_setting(
+            extra.get("typing_indicators"),
+            default=True,
+        )
+        try:
+            self.typing_refresh_interval = max(
+                1.0,
+                float(extra.get("typing_refresh_interval", 4.0)),
+            )
+        except (TypeError, ValueError):
+            self.typing_refresh_interval = 4.0
+        self._typing_refresh_tasks: Dict[str, asyncio.Task] = {}
+        self.auto_react = _bool_setting(
+            extra.get("auto_react"),
+            default=True,
+        )
+        self.auto_react_type = str(extra.get("auto_react_type") or "like")
+        self.split_paragraph_replies = _bool_setting(
+            extra.get("split_paragraph_replies"),
+            default=False,
+        )
+        self._seen_inbound_messages: OrderedDict[str, float] = OrderedDict()
+        self._recent_content_variants: OrderedDict[str, tuple[float, str]] = OrderedDict()
+        self._owns_webhook_listener = False
 
     # ------------------------------------------------------------------
     # API helpers
@@ -220,6 +275,154 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 return cleaned or text
         return text
 
+    @staticmethod
+    def _configured_webhook_events(extra: Dict[str, Any]) -> List[str]:
+        raw = extra.get("webhook_events")
+        if raw is None:
+            return list(_DEFAULT_WEBHOOK_EVENTS)
+        if isinstance(raw, str):
+            candidates = [item.strip() for item in raw.split(",")]
+        elif isinstance(raw, (list, tuple, set)):
+            candidates = [str(item).strip() for item in raw]
+        else:
+            logger.warning(
+                "[bluebubbles] invalid webhook_events config %r; using default %s",
+                raw,
+                _DEFAULT_WEBHOOK_EVENTS,
+            )
+            return list(_DEFAULT_WEBHOOK_EVENTS)
+
+        events: List[str] = []
+        for event in candidates:
+            if not event:
+                continue
+            if event not in _VALID_WEBHOOK_EVENTS:
+                logger.warning("[bluebubbles] ignoring unsupported webhook event: %s", event)
+                continue
+            if event not in events:
+                events.append(event)
+        return events or list(_DEFAULT_WEBHOOK_EVENTS)
+
+    @staticmethod
+    def _message_dedup_key(payload: Dict[str, Any], record: Dict[str, Any], text: str) -> str:
+        message_guid = BlueBubblesAdapter._value(
+            record.get("guid"),
+            record.get("messageGuid"),
+            record.get("id"),
+            payload.get("messageGuid"),
+        )
+        text_hash = hashlib.sha256(text.encode("utf-8", errors="ignore")).hexdigest()
+        if message_guid:
+            return f"guid:{message_guid}:{text_hash}"
+        # Payloads without a stable message GUID must use only the short-lived
+        # content key below. A 60-second text fallback would swallow legitimate
+        # repeated replies such as two distinct "yes" messages.
+        return ""
+
+    @staticmethod
+    def _message_content_dedup_key(
+        payload: Dict[str, Any], record: Dict[str, Any], text: str
+    ) -> tuple[str, str]:
+        """Best-effort duplicate key for BlueBubbles' duplicate DM webhooks."""
+        chat_guid = BlueBubblesAdapter._value(
+            record.get("chatGuid"),
+            payload.get("chatGuid"),
+            record.get("chat_guid"),
+            payload.get("chat_guid"),
+        )
+        chats = record.get("chats") or []
+        chat_identifier = BlueBubblesAdapter._value(
+            record.get("chatIdentifier"),
+            record.get("identifier"),
+            payload.get("chatIdentifier"),
+            payload.get("identifier"),
+        )
+        if not chat_guid and chats and isinstance(chats[0], dict):
+            chat_guid = (
+                chats[0].get("guid")
+                or chats[0].get("chatGuid")
+                or chats[0].get("[auth-key]")
+            )
+            chat_identifier = chat_identifier or BlueBubblesAdapter._value(
+                chats[0].get("chatIdentifier"),
+                chats[0].get("identifier"),
+                chats[0].get("displayName"),
+            )
+        sender = (
+            BlueBubblesAdapter._value(
+                record.get("handle", {}).get("address")
+                if isinstance(record.get("handle"), dict)
+                else None,
+                record.get("sender"),
+                record.get("from"),
+                record.get("address"),
+            )
+            or chat_identifier
+            or chat_guid
+        )
+        chat_style = chats[0].get("style") if chats and isinstance(chats[0], dict) else None
+        is_group = (
+            bool(record.get("isGroup"))
+            or (";+;" in (chat_guid or ""))
+            or (isinstance(chat_style, int) and chat_style >= 43)
+        )
+        canonical_chat = chat_guid if is_group else (chat_identifier or sender or chat_guid or "")
+        attachments = record.get("attachments") or []
+        attachment_ids = [
+            str(att.get("guid") or att.get("id") or att.get("filename") or "")
+            for att in attachments
+            if isinstance(att, dict)
+        ]
+        content_parts = [text, *sorted(item for item in attachment_ids if item)]
+        text_hash = hashlib.sha256(
+            "\u241f".join(content_parts).encode("utf-8", errors="ignore")
+        ).hexdigest()
+        key = f"recent:{'group' if is_group else 'dm'}:{canonical_chat}:{sender or ''}:{text_hash}"
+        variant = (
+            "nested"
+            if chats and not record.get("chatGuid") and not record.get("chatIdentifier")
+            else "top"
+        )
+        return key, variant
+
+    def _is_duplicate_inbound_message(
+        self, dedup_key: str, content_key: str, content_variant: str
+    ) -> bool:
+        now = time.monotonic()
+        while self._seen_inbound_messages:
+            _, seen_at = next(iter(self._seen_inbound_messages.items()))
+            if now - seen_at <= _DEDUP_TTL_SECONDS and len(self._seen_inbound_messages) <= _DEDUP_MAX_ENTRIES:
+                break
+            self._seen_inbound_messages.popitem(last=False)
+
+        duplicate = False
+        if dedup_key:
+            seen_at = self._seen_inbound_messages.get(dedup_key)
+            duplicate = seen_at is not None and now - seen_at <= _DEDUP_TTL_SECONDS
+            if not duplicate:
+                self._seen_inbound_messages[dedup_key] = now
+
+        if content_key:
+            prior = self._recent_content_variants.get(content_key)
+            content_duplicate = bool(
+                prior
+                and now - prior[0] <= _CONTENT_DEDUP_TTL_SECONDS
+                and prior[1] != content_variant
+            )
+            duplicate = duplicate or content_duplicate
+            if not content_duplicate:
+                self._recent_content_variants[content_key] = (now, content_variant)
+                self._recent_content_variants.move_to_end(content_key)
+
+        while len(self._seen_inbound_messages) > _DEDUP_MAX_ENTRIES:
+            self._seen_inbound_messages.popitem(last=False)
+        while self._recent_content_variants:
+            _, (seen_at, _) = next(iter(self._recent_content_variants.items()))
+            if now - seen_at <= _CONTENT_DEDUP_TTL_SECONDS and len(self._recent_content_variants) <= _DEDUP_MAX_ENTRIES:
+                break
+            self._recent_content_variants.popitem(last=False)
+        return duplicate
+
     async def _api_get(self, path: str) -> Dict[str, Any]:
         assert self.client is not None
         res = await self.client.get(self._api_url(path))
@@ -268,10 +471,34 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 self.client = None
             return False
 
+        try:
+            listener_started = await self._start_webhook_listener(web)
+        except Exception as exc:
+            logger.error("[bluebubbles] failed to start webhook listener: %s", exc)
+            if self.client:
+                await self.client.aclose()
+                self.client = None
+            self._mark_disconnected()
+            return False
+        self._owns_webhook_listener = listener_started
+        self._mark_connected()
+
+        if listener_started:
+            # Register webhook with BlueBubbles server only when this adapter owns
+            # the local listener. One-shot outbound senders may run while the
+            # gateway already owns the same webhook host/port; those senders can
+            # still deliver via REST and should not fail on EADDRINUSE.
+            if not await self._register_webhook():
+                logger.error("[bluebubbles] webhook registration failed")
+                await self.disconnect()
+                return False
+
+        return True
+
+    async def _start_webhook_listener(self, web) -> bool:
         # Explicit body cap: BlueBubbles webhook events are small JSON (or
         # form-encoded) payloads. client_max_size makes aiohttp enforce the
-        # cap on every read path — including chunked requests that carry no
-        # Content-Length (same pattern as webhook.py / raft, #58536/#58902).
+        # cap on every read path, including chunked requests.
         app = web.Application(client_max_size=_WEBHOOK_MAX_BODY_BYTES)
         app.router.add_get("/health", lambda _: web.Response(text="ok"))
         app.router.add_post(self.webhook_path, self._handle_webhook)
@@ -280,25 +507,45 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # aiohttp access logs write that request target to agent.log.
         self._runner = web.AppRunner(app, access_log=None)
         await self._runner.setup()
-        site = web.TCPSite(self._runner, self.webhook_host, self.webhook_port)
-        await site.start()
-        self._mark_connected()
+        try:
+            site = web.TCPSite(self._runner, self.webhook_host, self.webhook_port)
+            await site.start()
+        except OSError as exc:
+            await self._runner.cleanup()
+            self._runner = None
+            if getattr(exc, "errno", None) == 98 or "address already in use" in str(exc).lower():
+                logger.warning(
+                    "[bluebubbles] webhook listener already in use on %s:%s; "
+                    "continuing in outbound-only mode",
+                    self.webhook_host,
+                    self.webhook_port,
+                )
+                return False
+            raise
         logger.info(
             "[bluebubbles] webhook listening on http://%s:%s%s",
             self.webhook_host,
             self.webhook_port,
             self.webhook_path,
         )
-
-        # Register webhook with BlueBubbles server
-        # This is required for the server to know where to send events
-        await self._register_webhook()
-
         return True
 
     async def disconnect(self) -> None:
-        # Unregister webhook before cleaning up
-        await self._unregister_webhook()
+        for task in self._typing_refresh_tasks.values():
+            task.cancel()
+        if self._typing_refresh_tasks:
+            await asyncio.gather(
+                *self._typing_refresh_tasks.values(), return_exceptions=True
+            )
+            self._typing_refresh_tasks.clear()
+
+        # Unregister webhook only when this adapter owns the local listener.
+        # Outbound-only one-shot senders may reuse the REST client while the
+        # long-running gateway owns the listener; they must not remove that
+        # gateway's webhook registration during cleanup.
+        if self._owns_webhook_listener:
+            await self._unregister_webhook()
+            self._owns_webhook_listener = False
 
         if self.client:
             await self.client.aclose()
@@ -312,8 +559,18 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     def _webhook_url(self) -> str:
         """Compute the external webhook URL for BlueBubbles registration."""
         host = self.webhook_host
-        if host in {"0.0.0.0", "127.0.0.1", "localhost", "::"}:
-            host = "localhost"
+        # Preserve an explicit IPv4 loopback. On macOS the BlueBubbles Node
+        # process can resolve ``localhost`` to IPv6 ::1 while the aiohttp
+        # listener is bound to 127.0.0.1, causing inbound webhooks to fail.
+        # Wildcard listeners need a concrete loopback registration address,
+        # and IPv6 literals must be bracketed in URLs. Do not rewrite an
+        # IPv6-bound listener to an IPv4 address that may not reach it.
+        if host == "0.0.0.0":
+            host = "127.0.0.1"
+        elif host == "::":
+            host = "::1"
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
         return f"http://{host}:{self.webhook_port}{self.webhook_path}"
 
     @property
@@ -362,18 +619,36 @@ class BlueBubblesAdapter(BasePlatformAdapter):
 
         webhook_url = self._webhook_register_url
 
-        # Crash resilience — reuse an existing registration if present
+        # Crash resilience — reuse one exact registration. If the configured
+        # event set changed, replace stale registrations so config changes take
+        # effect instead of silently keeping the old subscription forever.
         existing = await self._find_registered_webhooks(webhook_url)
-        if existing:
+        expected_events = set(self.webhook_events)
+        if len(existing) == 1 and set(existing[0].get("events") or []) == expected_events:
             logger.info(
                 "[bluebubbles] webhook already registered: %s",
                 self._webhook_register_url_for_log,
             )
             return True
+        for webhook in existing:
+            webhook_id = webhook.get("id")
+            if not webhook_id:
+                continue
+            try:
+                response = await self.client.delete(
+                    self._api_url(f"/api/v1/webhook/{webhook_id}")
+                )
+                response.raise_for_status()
+            except Exception as exc:
+                logger.warning(
+                    "[bluebubbles] failed to replace stale webhook registration: %s",
+                    exc,
+                )
+                return False
 
         payload = {
             "url": webhook_url,
-            "events": ["new-message", "updated-message"],
+            "events": self.webhook_events,
         }
 
         try:
@@ -516,16 +791,22 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         text = self.format_message(content)
         if not text:
             return SendResult(success=False, error="BlueBubbles send requires text")
-        # Split on paragraph breaks first (double newlines) so each thought
-        # becomes its own iMessage bubble, then truncate any that are still
-        # too long.
-        paragraphs = [p.strip() for p in re.split(r'\n\s*\n', text) if p.strip()]
-        chunks: List[str] = []
-        for para in (paragraphs or [text]):
-            if len(para) <= self.MAX_MESSAGE_LENGTH:
-                chunks.append(para)
-            else:
-                chunks.extend(self.truncate_message(para, max_length=self.MAX_MESSAGE_LENGTH))
+        # Send normal replies as one iMessage bubble by default. Splitting on
+        # blank lines makes one assistant response look like several/duplicate
+        # replies in BlueBubbles. Users who prefer paragraph bubbles can opt in
+        # with split_paragraph_replies=true.
+        if self.split_paragraph_replies:
+            paragraphs = [p.strip() for p in re.split(r"\n\s*\n", text) if p.strip()]
+            chunks: List[str] = []
+            for para in (paragraphs or [text]):
+                if len(para) <= self.MAX_MESSAGE_LENGTH:
+                    chunks.append(para)
+                else:
+                    chunks.extend(self.truncate_message(para, max_length=self.MAX_MESSAGE_LENGTH))
+        elif len(text) <= self.MAX_MESSAGE_LENGTH:
+            chunks = [text]
+        else:
+            chunks = self.truncate_message(text, max_length=self.MAX_MESSAGE_LENGTH)
         last = SendResult(success=True)
         for chunk in chunks:
             guid = await self._resolve_chat_guid(chat_id)
@@ -694,20 +975,51 @@ class BlueBubblesAdapter(BasePlatformAdapter):
     # Typing indicators
     # ------------------------------------------------------------------
 
+    async def _post_typing(self, chat_id: str) -> None:
+        if not self.client:
+            return
+        guid = await self._resolve_chat_guid(chat_id)
+        if guid:
+            encoded = quote(guid, safe="")
+            await self.client.post(
+                self._api_url(f"/api/v1/chat/{encoded}/typing"), timeout=5
+            )
+
+    async def _refresh_typing(self, chat_id: str) -> None:
+        try:
+            while True:
+                await asyncio.sleep(self.typing_refresh_interval)
+                if not self.client or not self._helper_connected:
+                    return
+                try:
+                    await self._post_typing(chat_id)
+                except Exception as exc:
+                    logger.debug("[bluebubbles] typing refresh failed: %s", exc)
+        except asyncio.CancelledError:
+            raise
+
     async def send_typing(self, chat_id: str, metadata=None) -> None:
+        if not self.typing_indicators:
+            return
         if not self._private_api_enabled or not self._helper_connected or not self.client:
             return
         try:
-            guid = await self._resolve_chat_guid(chat_id)
-            if guid:
-                encoded = quote(guid, safe="")
-                await self.client.post(
-                    self._api_url(f"/api/v1/chat/{encoded}/typing"), timeout=5
+            await self._post_typing(chat_id)
+            task = self._typing_refresh_tasks.get(chat_id)
+            if task is None or task.done():
+                self._typing_refresh_tasks[chat_id] = asyncio.create_task(
+                    self._refresh_typing(chat_id)
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[bluebubbles] send_typing failed: %s", exc)
 
     async def stop_typing(self, chat_id: str) -> None:
+        task = self._typing_refresh_tasks.pop(chat_id, None)
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        if not self.typing_indicators:
+            return
         if not self._private_api_enabled or not self._helper_connected or not self.client:
             return
         try:
@@ -717,8 +1029,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 await self.client.delete(
                     self._api_url(f"/api/v1/chat/{encoded}/typing"), timeout=5
                 )
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("[bluebubbles] stop_typing failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Read receipts
@@ -740,8 +1052,33 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         return False
 
     # ------------------------------------------------------------------
-    # Tapback reactions
+    # Tapback reactions and processing UX
     # ------------------------------------------------------------------
+
+    async def _send_reaction(self, chat_id: str, message_id: Optional[str], reaction: str) -> bool:
+        if not self.client or not chat_id or not message_id:
+            return False
+        try:
+            guid = await self._resolve_chat_guid(chat_id)
+            if not guid:
+                return False
+            payload = {
+                "chatGuid": guid,
+                "selectedMessageGuid": message_id,
+                "reaction": reaction,
+                "partIndex": 0,
+            }
+            await self._api_post("/api/v1/message/react", payload)
+            return True
+        except Exception as exc:
+            logger.debug("[bluebubbles] reaction failed: %s", exc)
+            return False
+
+    async def on_processing_start(self, event: MessageEvent) -> None:
+        chat_id = getattr(event.source, "chat_id", "")
+        message_id = getattr(event, "message_id", None)
+        if self.auto_react:
+            await self._send_reaction(chat_id, message_id, self.auto_react_type)
 
     # ------------------------------------------------------------------
     # Chat info
@@ -906,6 +1243,8 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         # Only process message events; silently acknowledge everything else
         if event_type and event_type not in _MESSAGE_EVENTS:
             return web.Response(text="ok")
+        if event_type and event_type != "message" and event_type not in self.webhook_events:
+            return web.Response(text="ok")
 
         record = self._extract_payload_record(payload) or {}
         is_from_me = bool(
@@ -930,6 +1269,33 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             )
             or ""
         )
+
+        if event_type == "updated-message":
+            has_edit = bool(record.get("dateEdited") or record.get("date_edited"))
+            has_retraction = bool(
+                record.get("dateRetracted") or record.get("date_retracted")
+            )
+            # BlueBubbles also emits updated-message for delivery/read receipts
+            # and other status-only metadata changes. Those should keep the
+            # webhook subscription alive for receipt visibility, but must not be
+            # routed to the agent as duplicate user messages. Retractions are
+            # likewise acknowledged here because the adapter does not support
+            # deleting an already-dispatched gateway message.
+            if has_retraction or not has_edit:
+                return web.Response(text="ok")
+
+        # Gate exact replays and immediate cross-shape webhook variants before
+        # attachment downloads. Otherwise a suppressed duplicate can still
+        # repeat network/cache side effects even though it is never dispatched.
+        dedup_key = self._message_dedup_key(payload, record, text)
+        content_dedup_key, content_variant = self._message_content_dedup_key(
+            payload, record, text
+        )
+        if self._is_duplicate_inbound_message(
+            dedup_key, content_dedup_key, content_variant
+        ):
+            logger.info("[bluebubbles] duplicate inbound webhook ignored")
+            return web.Response(text="ok")
 
         # --- Inbound attachment handling ---
         attachments = record.get("attachments") or []
@@ -975,16 +1341,24 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             payload.get("guid"),
         )
         # Fallback: BlueBubbles v1.9+ webhook payloads omit top-level chatGuid;
-        # the chat GUID is nested under data.chats[0].guid instead.
-        if not chat_guid:
-            _chats = record.get("chats") or []
-            if _chats and isinstance(_chats[0], dict):
-                chat_guid = _chats[0].get("guid") or _chats[0].get("chatGuid")
+        # the chat GUID is nested under data.chats[0].guid instead. Some private
+        # API group payloads only expose the stable group identity as [auth-key].
+        _chats = record.get("chats") or []
+        first_chat = _chats[0] if _chats and isinstance(_chats[0], dict) else {}
+        if not chat_guid and first_chat:
+            chat_guid = (
+                first_chat.get("guid")
+                or first_chat.get("chatGuid")
+                or first_chat.get("[auth-key]")
+            )
         chat_identifier = self._value(
             record.get("chatIdentifier"),
             record.get("identifier"),
             payload.get("chatIdentifier"),
             payload.get("identifier"),
+            first_chat.get("chatIdentifier"),
+            first_chat.get("identifier"),
+            first_chat.get("displayName"),
         )
         sender = (
             self._value(
@@ -1004,7 +1378,12 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             return web.json_response({"error": "missing message fields"}, status=400)
 
         session_chat_id = chat_guid or chat_identifier
-        is_group = bool(record.get("isGroup")) or (";+;" in (chat_guid or ""))
+        chat_style = first_chat.get("style")
+        is_group = (
+            bool(record.get("isGroup"))
+            or (";+;" in (chat_guid or ""))
+            or (isinstance(chat_style, int) and chat_style >= 43)
+        )
         if is_group and self.require_mention:
             if not self._message_matches_mention_patterns(text):
                 logger.debug(
