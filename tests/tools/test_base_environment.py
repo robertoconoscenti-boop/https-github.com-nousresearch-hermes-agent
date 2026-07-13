@@ -214,8 +214,13 @@ class TestAtomicSnapshotConcurrencyBehavioral:
     """
 
     def _run(self, script):
-        import subprocess
-        return subprocess.run(["/bin/bash", "-c", script], capture_output=True, text=True)
+        import shutil, subprocess
+        # Resolve bash the same way the skip guard does (shutil.which). The
+        # previous hardcoded "/bin/bash" doesn't exist on Windows even when
+        # bash is on PATH (e.g. Git Bash at C:\Program Files\Git\...), so the
+        # "bash required" skip guard passed but subprocess raised WinError 2.
+        bash = shutil.which("bash") or "/bin/bash"
+        return subprocess.run([bash, "-c", script], capture_output=True, text=True)
 
     def test_concurrent_writes_never_tear_the_snapshot(self, tmp_path):
         import shutil
