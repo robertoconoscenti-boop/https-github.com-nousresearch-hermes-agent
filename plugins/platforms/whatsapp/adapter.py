@@ -89,6 +89,11 @@ def _kill_port_process(port: int) -> None:
                 ["netstat", "-ano", "-p", "TCP"],
                 capture_output=True, text=True, timeout=5,
                 creationflags=windows_hide_flags(),
+                # netstat emits a localized (GBK on Chinese Windows) header;
+                # decode with replace so the background reader thread doesn't
+                # crash on non-UTF-8 bytes and silently abort the port kill
+                # (the parser only reads ASCII LISTENING + port suffix).
+                errors="replace",
             )
             for line in result.stdout.splitlines():
                 parts = line.split()
