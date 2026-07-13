@@ -146,6 +146,18 @@ class TestBuildOSSConfig:
         oss, _ = build_oss_config(flags)
         assert oss["vector_store"]["config"]["path"] == "/data/qdrant"
 
+    def test_default_qdrant_path_tracks_active_profile(self, tmp_path, monkeypatch):
+        active_home = tmp_path / "profile-a"
+        monkeypatch.setattr("plugins.memory.mem0._setup.get_hermes_home", lambda: active_home)
+        flags = parse_flags(["--mode", "oss", "--oss-llm-key", "sk-oai"])
+
+        first, _ = build_oss_config(flags)
+        active_home = tmp_path / "profile-b"
+        second, _ = build_oss_config(flags)
+
+        assert first["vector_store"]["config"]["path"] == str(tmp_path / "profile-a" / "mem0_qdrant")
+        assert second["vector_store"]["config"]["path"] == str(tmp_path / "profile-b" / "mem0_qdrant")
+
 
 class TestWriteEnv:
 
