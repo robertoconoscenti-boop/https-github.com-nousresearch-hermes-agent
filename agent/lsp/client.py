@@ -47,7 +47,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
-from urllib.parse import quote, unquote
+from urllib.parse import quote, unquote, urlsplit
 
 from agent.lsp.protocol import (
     ERROR_CONTENT_MODIFIED,
@@ -78,30 +78,49 @@ MAX_CONTENT_MODIFIED_RETRIES = 3
 RETRY_BASE_DELAY = 0.5  # 0.5, 1.0, 2.0 — exponential
 
 
+def _absolute_path(path: str) -> str:
+    """Return an absolute normalized path without changing its case."""
+    return os.path.abspath(os.path.normpath(path))
+
+
+def _path_key(path: str) -> str:
+    """Return a stable key for per-file LSP state."""
+    normalized = _absolute_path(path)
+    return os.path.normcase(normalized) if os.name == "nt" else normalized
+
+
 def file_uri(path: str) -> str:
     """Return ``file://`` URI for an absolute filesystem path.
 
     Mirrors Node's ``pathToFileURL`` — handles spaces, unicode, and
     Windows drive letters (``C:\\foo`` → ``file:///C:/foo``).
     """
-    abs_path = os.path.abspath(path)
+    abs_path = _absolute_path(path)
     if os.name == "nt":
-        # Windows: backslash → forward slash, prepend extra slash so
-        # the drive letter shows up as part of the path component.
+        # Windows: backslash → forward slash. UNC paths already start with
+        # ``//`` and therefore carry their file-URI authority directly.
         abs_path = abs_path.replace("\\", "/")
+        if abs_path.startswith("//"):
+            return "file:" + quote(abs_path, safe="/:")
         if not abs_path.startswith("/"):
             abs_path = "/" + abs_path
     return "file://" + quote(abs_path, safe="/:")
 
 
 def uri_to_path(uri: str) -> str:
-    """Inverse of :func:`file_uri`."""
+    """Inverse of :func:`file_uri`, normalized for stable dictionary keys."""
     if not uri.startswith("file://"):
         return uri
-    raw = uri[len("file://"):]
-    if os.name == "nt" and raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
+    if os.name != "nt":
+        return os.path.normpath(unquote(uri[len("file://"):]))
+
+    parsed = urlsplit(uri)
+    raw = unquote(parsed.path)
+    if parsed.netloc and parsed.netloc.lower() != "localhost":
+        raw = f"//{parsed.netloc}{raw}"
+    elif raw.startswith("/") and len(raw) > 2 and raw[2] == ":":
         raw = raw[1:]  # strip leading slash before drive letter
-    return os.path.normpath(unquote(raw))
+    return _path_key(raw)
 
 
 def _end_position(text: str) -> Dict[str, int]:
@@ -196,6 +215,13 @@ class LSPClient:
         # Per-path version of the latest push (matches our didChange
         # version when the server respects it).
         self._published_version: Dict[str, int] = {}
+        # Global publication sequence captured per path.  TypeScript omits
+        # document versions, so this lets a waiter distinguish a post-edit
+        # push for its file from an unrelated file's publication.
+        self._published_counter: Dict[str, int] = {}
+        # Baselines are tied to the document version returned by open_file so
+        # overlapping edits do not overwrite each other's freshness boundary.
+        self._diagnostic_baselines: Dict[tuple[str, int], int] = {}
         # First-push seen flag, for typescript-style seed-on-first-push.
         self._first_push_seen: Set[str] = set()
         # Capability registrations — only diagnostic ones are tracked.
@@ -650,21 +676,19 @@ class LSPClient:
         loop_time = asyncio.get_event_loop().time()
 
         if self._seed_first_push and path not in self._first_push_seen:
-            # First push: seed without firing the event so a waiter
-            # doesn't resolve on the very first push (which arrives
-            # before the user-triggered didChange could've produced
-            # fresh diagnostics).
+            # First push: seed without marking it published or firing the
+            # event. TypeScript commonly emits an initial empty result before
+            # its semantic pass; a waiter must stay alive for the fresh push.
             self._first_push_seen.add(path)
             self._push_diagnostics[path] = diagnostics
-            self._published[path] = loop_time
-            if isinstance(version, int):
-                self._published_version[path] = version
             return
 
         self._push_diagnostics[path] = diagnostics
         self._published[path] = loop_time
         if isinstance(version, int):
             self._published_version[path] = version
+        else:
+            self._published_version.pop(path, None)
         self._first_push_seen.add(path)
         # Bump the monotonic push counter and wake every waiter.  We
         # keep the Event sticky-set so any wait already in progress
@@ -672,6 +696,7 @@ class LSPClient:
         # decide whether to keep waiting.  ``_push_counter`` is what
         # they actually compare against to detect a fresh event.
         self._push_counter += 1
+        self._published_counter[path] = self._push_counter
         self._push_event.set()
 
     # ------------------------------------------------------------------
@@ -687,14 +712,16 @@ class LSPClient:
         if not self.is_running:
             raise LSPProtocolError("client not running")
 
-        abs_path = os.path.abspath(path)
+        abs_path = _absolute_path(path)
+        path_key = _path_key(abs_path)
         try:
             text = Path(abs_path).read_text(encoding="utf-8", errors="replace")
         except OSError as e:
             raise LSPProtocolError(f"cannot read {abs_path}: {e}") from e
 
         uri = file_uri(abs_path)
-        existing = self._files.get(abs_path)
+        existing = self._files.get(path_key)
+        diagnostic_counter = self._push_counter
 
         if existing is not None:
             # Re-open: bump version, fire didChangeWatchedFiles + didChange.
@@ -724,7 +751,11 @@ class LSPClient:
                     "contentChanges": content_changes,
                 },
             )
-            self._files[abs_path] = {"version": new_version, "text": text}
+            self._files[path_key] = {
+                "version": new_version,
+                "text": text,
+            }
+            self._diagnostic_baselines[(path_key, new_version)] = diagnostic_counter
             return new_version
 
         # First open: didChangeWatchedFiles CREATED + didOpen.
@@ -734,10 +765,11 @@ class LSPClient:
         )
         # Clear any stale push/pull entries — fresh open should start
         # from scratch.
-        self._push_diagnostics.pop(abs_path, None)
-        self._pull_diagnostics.pop(abs_path, None)
-        self._published.pop(abs_path, None)
-        self._published_version.pop(abs_path, None)
+        self._push_diagnostics.pop(path_key, None)
+        self._pull_diagnostics.pop(path_key, None)
+        self._published.pop(path_key, None)
+        self._published_version.pop(path_key, None)
+        self._published_counter.pop(path_key, None)
         await self._send_notification(
             "textDocument/didOpen",
             {
@@ -749,14 +781,18 @@ class LSPClient:
                 }
             },
         )
-        self._files[abs_path] = {"version": 0, "text": text}
+        self._files[path_key] = {
+            "version": 0,
+            "text": text,
+        }
+        self._diagnostic_baselines[(path_key, 0)] = diagnostic_counter
         return 0
 
     async def save_file(self, path: str) -> None:
         """Send didSave for ``path``.  Some linters re-scan only on save."""
         if not self.is_running:
             return
-        abs_path = os.path.abspath(path)
+        abs_path = _absolute_path(path)
         await self._send_notification(
             "textDocument/didSave",
             {"textDocument": {"uri": file_uri(abs_path)}},
@@ -774,7 +810,7 @@ class LSPClient:
         """
         try:
             params: Dict[str, Any] = {
-                "textDocument": {"uri": file_uri(os.path.abspath(path))}
+                "textDocument": {"uri": file_uri(_absolute_path(path))}
             }
             result = await self._send_request_with_retry(
                 "textDocument/diagnostic",
@@ -788,7 +824,7 @@ class LSPClient:
             return
         items = result.get("items")
         if isinstance(items, list):
-            self._pull_diagnostics[os.path.abspath(path)] = items
+            self._pull_diagnostics[_path_key(path)] = items
         related = result.get("relatedDocuments")
         if isinstance(related, dict):
             for uri, sub in related.items():
@@ -814,7 +850,12 @@ class LSPClient:
         """
         budget = DIAGNOSTICS_FULL_WAIT if mode == "full" else DIAGNOSTICS_DOCUMENT_WAIT
         deadline = asyncio.get_event_loop().time() + budget
-        abs_path = os.path.abspath(path)
+        abs_path = _absolute_path(path)
+        path_key = _path_key(abs_path)
+        baseline = self._diagnostic_baselines.pop(
+            (path_key, version), self._push_counter
+        )
+        self._pull_diagnostics.pop(path_key, None)
 
         while True:
             remaining = deadline - asyncio.get_event_loop().time()
@@ -823,65 +864,92 @@ class LSPClient:
 
             # Concurrent: document pull + push wait.
             pull_task = asyncio.create_task(self._pull_document_diagnostics(abs_path))
-            push_task = asyncio.create_task(self._wait_for_fresh_push(abs_path, version, remaining))
-            done, pending = await asyncio.wait(
-                {pull_task, push_task},
-                timeout=remaining,
-                return_when=asyncio.FIRST_COMPLETED,
+            push_task = asyncio.create_task(
+                self._wait_for_fresh_push(path_key, version, remaining, baseline)
             )
-            for t in pending:
-                t.cancel()
-            for t in pending:
-                try:
-                    await t
-                except (asyncio.CancelledError, Exception):  # noqa: BLE001
-                    pass
+            try:
+                done, _ = await asyncio.wait(
+                    {pull_task, push_task},
+                    timeout=remaining,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+
+                # Some push-only servers (notably typescript-language-server)
+                # reject textDocument/diagnostic immediately.  Keep the push
+                # waiter alive for the remaining budget instead of repeatedly
+                # issuing unsupported pull requests.
+                if (
+                    pull_task in done
+                    and not push_task.done()
+                    and path_key not in self._pull_diagnostics
+                ):
+                    remaining = deadline - asyncio.get_event_loop().time()
+                    if remaining > 0:
+                        try:
+                            await asyncio.wait_for(push_task, timeout=remaining)
+                        except asyncio.TimeoutError:
+                            pass
+            finally:
+                for task in (pull_task, push_task):
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(pull_task, push_task, return_exceptions=True)
 
             # If we got a fresh push for our version, we're done.
-            current_v = self._published_version.get(abs_path)
-            if abs_path in self._published and (
-                current_v is None or current_v >= version
+            current_v = self._published_version.get(path_key)
+            published_counter = self._published_counter.get(path_key, 0)
+            if path_key in self._published and (
+                (current_v is not None and current_v >= version)
+                or (current_v is None and published_counter > baseline)
             ):
                 return
 
             # Pull may have populated _pull_diagnostics — that's also
             # success.
-            if abs_path in self._pull_diagnostics:
+            if path_key in self._pull_diagnostics:
                 return
 
             # Loop until budget runs out.
 
-    async def _wait_for_fresh_push(self, path: str, version: int, timeout: float) -> None:
+    async def _wait_for_fresh_push(
+        self, path: str, version: int, timeout: float, baseline: int
+    ) -> None:
         """Wait until a publishDiagnostics arrives for ``path`` at ``version``+."""
         deadline = asyncio.get_event_loop().time() + timeout
-        baseline = self._push_counter
         while True:
             current_v = self._published_version.get(path)
-            if path in self._published and (current_v is None or current_v >= version):
-                # Debounce — wait a tick in case more diagnostics arrive
-                # immediately after.  TS often emits in pairs.  We
-                # snapshot the counter so we wake on a *new* push, not
-                # on the one that satisfied us a moment ago.
-                debounce_baseline = self._push_counter
-                debounce_deadline = asyncio.get_event_loop().time() + PUSH_DEBOUNCE
-                while self._push_counter == debounce_baseline:
-                    remaining = debounce_deadline - asyncio.get_event_loop().time()
-                    if remaining <= 0:
+            published_counter = self._published_counter.get(path, 0)
+            fresh = (
+                current_v is not None and current_v >= version
+            ) or (
+                current_v is None and published_counter > baseline
+            )
+            if path in self._published and fresh:
+                # Wait until the push stream has been quiet for one debounce
+                # interval. TypeScript can publish stale and corrected
+                # unversioned snapshots in quick succession after didChange.
+                while True:
+                    last_published = self._published.get(path)
+                    if last_published is None:
+                        break
+                    now = asyncio.get_event_loop().time()
+                    quiet_remaining = min(
+                        PUSH_DEBOUNCE - (now - last_published),
+                        deadline - now,
+                    )
+                    if quiet_remaining <= 0:
                         break
                     self._push_event.clear()
                     try:
-                        await asyncio.wait_for(self._push_event.wait(), timeout=remaining)
+                        await asyncio.wait_for(
+                            self._push_event.wait(), timeout=quiet_remaining
+                        )
                     except asyncio.TimeoutError:
                         break
                 return
             remaining = deadline - asyncio.get_event_loop().time()
             if remaining <= 0:
                 return
-            if self._push_counter > baseline:
-                # New event arrived but predicate still false — re-check
-                # immediately without waiting again.
-                baseline = self._push_counter
-                continue
             self._push_event.clear()
             try:
                 await asyncio.wait_for(self._push_event.wait(), timeout=min(remaining, 0.5))
@@ -895,7 +963,7 @@ class LSPClient:
         deduplicated by ``(severity, code, message, range)`` content
         key.  Empty list if the server hasn't published anything.
         """
-        abs_path = os.path.abspath(path)
+        abs_path = _path_key(path)
         push = self._push_diagnostics.get(abs_path) or []
         pull = self._pull_diagnostics.get(abs_path) or []
         return _dedupe(push, pull)
