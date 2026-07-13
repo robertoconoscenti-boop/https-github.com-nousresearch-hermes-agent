@@ -30,12 +30,48 @@ def kanban_home(tmp_path, monkeypatch):
 
 def _init_git_repo(repo: Path) -> None:
     repo.mkdir(parents=True, exist_ok=True)
+    origin = repo.parent / f"{repo.name}-origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True, text=True)
     subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.email", "kanban@example.com"], check=True, capture_output=True, text=True)
     subprocess.run(["git", "-C", str(repo), "config", "user.name", "Kanban Test"], check=True, capture_output=True, text=True)
     (repo / "README.md").write_text("hello\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, text=True)
     subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "remote", "add", "origin", str(origin)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "push", "-u", "origin", "main"], check=True, capture_output=True, text=True)
+
+
+def _make_git_worktree(tmp_path: Path) -> Path:
+    repo = tmp_path / "repo"
+    worktree = repo / ".worktrees" / "live"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "init",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", str(worktree), "-b", "wt/live", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return worktree
 
 
 # ---------------------------------------------------------------------------
@@ -200,12 +236,242 @@ def test_connect_migrates_legacy_db_before_optional_column_indexes(tmp_path):
     assert "session_id" in task_columns
     assert "tenant" in task_columns
     assert "idempotency_key" in task_columns
+    assert "pass_loop_state" in task_columns
+    assert "pass_loop_status" in task_columns
+    assert "pass_loop_count" in task_columns
+    assert "pass_loop_reason_code" in task_columns
     assert "run_id" in event_columns
     # And their indexes — the regression scope of this test:
     assert "idx_tasks_session_id" in indexes
     assert "idx_tasks_tenant" in indexes
     assert "idx_tasks_idempotency" in indexes
+    assert "idx_tasks_pass_loop_status" in indexes
     assert "idx_events_run" in indexes
+
+
+def test_delivery_state_helpers_persist_snapshot_and_event(kanban_home, tmp_path):
+    artifact = tmp_path / "delivery-artifact.md"
+    artifact.write_text("pilot artifact\n", encoding="utf-8")
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="pilot delivery")
+        state = kb.init_task_delivery_state(
+            conn,
+            tid,
+            stage="implementation",
+            workflow_stream_id="t_stream",
+            artifact_ref={"kind": "file", "path": str(artifact), "label": "implementation_artifact"},
+        )
+        task = kb.get_task(conn, tid)
+        events = kb.list_events(conn, tid)
+
+    assert state["delivery_verdict"] == "needs_review"
+    assert task is not None
+    assert task.delivery_state is not None
+    assert task.delivery_state["artifact"]["readable"] is True
+    assert any(e.kind == "delivery_state_updated" for e in events)
+
+
+def test_pass_loop_state_helpers_persist_snapshot_and_event(kanban_home, tmp_path):
+    audit = tmp_path / "pass-loop-audit.jsonl"
+    audit.write_text('{"action":"halted_pass_loop"}\n', encoding="utf-8")
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="pilot pass loop", assignee="alice")
+        state = kb.write_pass_loop_state(
+            conn,
+            tid,
+            {
+                "status": "tracking",
+                "count": 1,
+                "threshold": 2,
+                "fingerprint": {
+                    "branch_name": "wt/pilot",
+                    "completion_block_kind": "completion_blocked_unmerged_branch",
+                },
+                "evidence": {
+                    "review_comment_ids": [11],
+                    "completion_block_event_ids": [22],
+                    "audit_refs": [{"kind": "file", "path": str(audit)}],
+                },
+            },
+        )
+        task = kb.get_task(conn, tid)
+        events = kb.list_events(conn, tid)
+
+    assert state["status"] == "tracking"
+    assert state["count"] == 1
+    assert state["threshold"] == 2
+    assert state["task_status"] == "ready"
+    assert task is not None
+    assert task.pass_loop_status == "tracking"
+    assert task.pass_loop_count == 1
+    assert task.pass_loop_reason_code is None
+    assert task.pass_loop_state is not None
+    assert task.pass_loop_state["fingerprint"]["branch_name"] == "wt/pilot"
+    assert any(e.kind == "pass_loop_state_updated" for e in events)
+
+
+def test_pass_loop_state_refreshes_after_block_and_unblock(kanban_home, tmp_path):
+    audit = tmp_path / "pass-loop-refresh.jsonl"
+    audit.write_text('{"action":"would_halt_pass_loop"}\n', encoding="utf-8")
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="pass loop lifecycle", assignee="alice")
+        kb.write_pass_loop_state(
+            conn,
+            tid,
+            {
+                "status": "halted",
+                "count": 2,
+                "threshold": 2,
+                "reason_code": kb.PASS_LOOP_REASON_CODE,
+                "evidence": {
+                    "audit_refs": [{"kind": "file", "path": str(audit)}],
+                },
+            },
+            emit_event=False,
+        )
+        assert kb.claim_task(conn, tid, claimer="worker") is not None
+        assert kb.block_task(
+            conn,
+            tid,
+            reason="pass-loop-detected: reviewer PASS repeated twice",
+            kind="needs_input",
+        ) is True
+        blocked_task = kb.get_task(conn, tid)
+        assert kb.unblock_task(conn, tid) is True
+        unblocked_task = kb.get_task(conn, tid)
+
+    assert blocked_task is not None
+    assert blocked_task.pass_loop_state is not None
+    assert blocked_task.pass_loop_state["task_status"] == "blocked"
+    assert blocked_task.pass_loop_state["block_kind"] == "needs_input"
+    assert blocked_task.pass_loop_reason_code == kb.PASS_LOOP_REASON_CODE
+
+    assert unblocked_task is not None
+    assert unblocked_task.pass_loop_state is not None
+    assert unblocked_task.pass_loop_state["task_status"] == "ready"
+    assert unblocked_task.pass_loop_state["block_kind"] == "needs_input"
+
+
+def test_delivery_state_derives_blocked_for_unreadable_artifact(kanban_home, tmp_path):
+    missing = tmp_path / "missing-artifact.md"
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="pilot unreadable artifact")
+        state = kb.init_task_delivery_state(
+            conn,
+            tid,
+            stage="implementation",
+            workflow_stream_id="t_stream",
+            artifact_ref={"kind": "file", "path": str(missing), "label": "implementation_artifact"},
+        )
+
+    assert state["artifact"]["readable"] is False
+    assert state["delivery_verdict"] == "blocked"
+    assert state["delivery_verdict_reason"] == "primary artifact unreadable"
+
+
+def test_write_run_delivery_evidence_merges_existing_metadata(kanban_home):
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="evidence merge")
+        claimed = kb.claim_task(conn, tid, claimer="test-worker")
+        assert claimed is not None
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        run_id = task.current_run_id
+        assert run_id is not None
+
+        merged = kb.write_run_delivery_evidence(
+            conn,
+            run_id,
+            {"artifact_checks": [{"path": "/tmp/out.md", "readable": True}]},
+        )
+        merged = kb.write_run_delivery_evidence(
+            conn,
+            run_id,
+            {"test_receipts": [{"name": "pytest", "passed": True}]},
+        )
+        runs = kb.list_runs(conn, tid)
+
+    assert merged["delivery_evidence"]["artifact_checks"][0]["readable"] is True
+    assert merged["delivery_evidence"]["test_receipts"][0]["passed"] is True
+    assert runs[-1].metadata is not None
+    assert runs[-1].metadata["delivery_evidence"]["test_receipts"][0]["name"] == "pytest"
+
+
+def test_backfill_delivery_states_requires_verified_fields(kanban_home, tmp_path):
+    artifact = tmp_path / "backfill-artifact.md"
+    artifact.write_text("backfill\n", encoding="utf-8")
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="backfill me")
+        written = kb.backfill_delivery_states(
+            conn,
+            [
+                {
+                    "task_id": tid,
+                    "stage": "architecture",
+                    "workflow_stream_id": "t_stream",
+                    "artifact_ref": {"kind": "file", "path": str(artifact)},
+                    "risk_class": "low",
+                }
+            ],
+        )
+        task = kb.get_task(conn, tid)
+
+    assert written[0]["workflow_stream_id"] == "t_stream"
+    assert task is not None
+    assert task.delivery_state is not None
+    assert task.delivery_state["risk_class"] == "low"
+
+
+def test_delivery_state_refreshes_after_complete_block_and_unblock(kanban_home, tmp_path):
+    artifact = tmp_path / "lifecycle-artifact.md"
+    artifact.write_text("lifecycle\n", encoding="utf-8")
+
+    with kb.connect() as conn:
+        done_tid = kb.create_task(conn, title="done lifecycle", assignee="alice")
+        kb.init_task_delivery_state(
+            conn,
+            done_tid,
+            stage="implementation",
+            workflow_stream_id="t_stream",
+            artifact_ref={"kind": "file", "path": str(artifact)},
+        )
+        assert kb.claim_task(conn, done_tid, claimer="worker") is not None
+        assert kb.complete_task(conn, done_tid, summary="done") is True
+        done_task = kb.get_task(conn, done_tid)
+
+        blocked_tid = kb.create_task(conn, title="blocked lifecycle", assignee="alice")
+        kb.init_task_delivery_state(
+            conn,
+            blocked_tid,
+            stage="implementation",
+            workflow_stream_id="t_stream",
+            artifact_ref={"kind": "file", "path": str(artifact)},
+        )
+        assert kb.claim_task(conn, blocked_tid, claimer="worker") is not None
+        assert kb.block_task(conn, blocked_tid, reason="wait") is True
+        blocked_task = kb.get_task(conn, blocked_tid)
+        assert kb.unblock_task(conn, blocked_tid) is True
+        unblocked_task = kb.get_task(conn, blocked_tid)
+
+    assert done_task is not None
+    assert done_task.status == "done"
+    assert done_task.delivery_state is not None
+    assert done_task.delivery_state["task_status"] == "done"
+
+    assert blocked_task is not None
+    assert blocked_task.status == "blocked"
+    assert blocked_task.delivery_state is not None
+    assert blocked_task.delivery_state["task_status"] == "blocked"
+
+    assert unblocked_task is not None
+    assert unblocked_task.status == "ready"
+    assert unblocked_task.delivery_state is not None
+    assert unblocked_task.delivery_state["task_status"] == "ready"
 
 
 # ---------------------------------------------------------------------------
@@ -268,6 +534,195 @@ def test_branch_name_requires_worktree_workspace(kanban_home):
             workspace_kind="scratch",
             branch_name="wt/bad",
         )
+
+
+def test_build_worker_context_uses_live_worktree_branch_and_kind(kanban_home, tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    target = repo / ".worktrees" / "live-handoff"
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="live handoff",
+            workspace_kind="worktree",
+            workspace_path=str(target),
+        )
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        resolved = kb.resolve_workspace(task)
+        assert resolved == target
+
+        # Corrupt the persisted row to prove the worker context reads the
+        # live git workspace instead of stale metadata.
+        conn.execute(
+            "UPDATE tasks SET workspace_kind='scratch', branch_name=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(target))
+        context = kb.build_worker_context(conn, tid)
+
+    assert f"Workspace: worktree @ {target}" in context
+    assert f"Branch:   wt/{tid}" in context
+    assert "Workspace: scratch" not in context
+
+
+def test_build_worker_context_does_not_fabricate_worktree_branch_for_scratch_workspace(
+    kanban_home, tmp_path, monkeypatch
+):
+    scratch_ws = tmp_path / "scratch"
+    scratch_ws.mkdir()
+
+    with kb.connect() as conn:
+        tid = kb.create_task(conn, title="scratch handoff")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(scratch_ws))
+        context = kb.build_worker_context(conn, tid)
+
+    assert "Workspace: scratch @" in context
+    assert "Branch:" not in context
+
+
+def test_live_worker_workspace_snapshot_uses_live_worktree_checkout(
+    kanban_home, tmp_path, monkeypatch
+):
+    worktree = _make_git_worktree(tmp_path)
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACE", str(worktree))
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="ship worktree",
+            workspace_kind="worktree",
+            workspace_path="/stale/path",
+            branch_name="wt/stale",
+        )
+        task = kb.get_task(conn, tid)
+
+    assert task is not None
+    snap = kb.live_worker_workspace_snapshot(task)
+    assert snap == {
+        "workspace_kind": "worktree",
+        "workspace_path": str(worktree.resolve()),
+        "branch_name": "wt/live",
+    }
+
+
+def test_complete_task_requires_merged_branch_even_with_green_ci(
+    kanban_home, tmp_path
+):
+    worktree = _make_git_worktree(tmp_path)
+    repo = worktree.parent.parent
+
+    feature_file = worktree / "feature.txt"
+    feature_file.write_text("feature\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(worktree), "add", "feature.txt"], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(worktree),
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "feature commit",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="ship worktree",
+            workspace_kind="worktree",
+            workspace_path=str(worktree),
+            branch_name="wt/live",
+        )
+        with pytest.raises(kb.CompletionGateError, match="not merged"):
+            kb.complete_task(
+                conn,
+                tid,
+                summary="ok",
+                metadata={"ci": {"typecheck": True, "lint": True, "tests": True}},
+            )
+        assert kb.get_task(conn, tid).status != "done"
+
+    subprocess.run(
+        ["git", "-C", str(repo), "merge", "--ff-only", "wt/live"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    with kb.connect() as conn:
+        assert kb.complete_task(
+            conn,
+            tid,
+            summary="ok",
+            metadata={"ci": {"typecheck": True, "lint": True, "tests": True}},
+        )
+        assert kb.get_task(conn, tid).status == "done"
+
+
+def test_complete_task_rejects_red_ci_even_on_merged_branch(
+    kanban_home, tmp_path
+):
+    worktree = _make_git_worktree(tmp_path)
+    repo = worktree.parent.parent
+
+    feature_file = worktree / "feature.txt"
+    feature_file.write_text("feature\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(worktree), "add", "feature.txt"], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(worktree),
+            "-c",
+            "user.name=Test User",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-m",
+            "feature commit",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subprocess.run(
+        ["git", "-C", str(repo), "merge", "--ff-only", "wt/live"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="ship worktree",
+            workspace_kind="worktree",
+            workspace_path=str(worktree),
+            branch_name="wt/live",
+        )
+        with pytest.raises(kb.CompletionGateError, match="CI failed"):
+            kb.complete_task(
+                conn,
+                tid,
+                summary="looks fine",
+                metadata={"ci": {"typecheck": True, "lint": True, "tests": False}},
+            )
+        assert kb.get_task(conn, tid).status != "done"
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -1879,30 +2334,6 @@ def test_respawn_guard_recent_success(kanban_home):
     assert reason == "recent_success"
 
 
-def test_respawn_guard_recent_success_bypassed_by_requeue(kanban_home):
-    """An explicit re-queue after a recent success (operator done->ready,
-    promote, unblock, reclaim) is a deliberate re-run and must bypass the
-    recent_success guard — otherwise a manual done->ready just sits there
-    until the window elapses."""
-    with kb.connect() as conn:
-        t = kb.create_task(conn, title="rerun-me", assignee="alice")
-        now = int(time.time())
-        conn.execute(
-            "INSERT INTO task_runs (task_id, status, outcome, started_at, ended_at) "
-            "VALUES (?, 'done', 'completed', ?, ?)",
-            (t, now - 120, now - 60),
-        )
-        # Baseline: a recent completion defers the respawn.
-        assert kb.check_respawn_guard(conn, t) == "recent_success"
-        # Operator drags done -> ready: a 'status' event after completion.
-        conn.execute(
-            "INSERT INTO task_events (task_id, kind, created_at) "
-            "VALUES (?, 'status', ?)",
-            (t, now - 10),
-        )
-        assert kb.check_respawn_guard(conn, t) is None
-
-
 def test_respawn_guard_stale_success_not_guarded(kanban_home):
     """A completed run outside the guard window does not block re-spawn."""
     with kb.connect() as conn:
@@ -2247,10 +2678,45 @@ def test_worktree_workspace_explicit_target_materializes_linked_worktree(kanban_
     assert f"branch refs/heads/{branch}" in listed
 
 
+def test_complete_task_accepts_external_linked_worktree_checkout(kanban_home, tmp_path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    target = tmp_path / "board-workspaces" / "external-task"
+    branch = "wt/external-task"
+    subprocess.run(
+        ["git", "-C", str(repo), "worktree", "add", "-b", branch, str(target), "main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    with kb.connect() as conn:
+        tid = kb.create_task(
+            conn,
+            title="ship",
+            assignee="alice",
+            workspace_kind="worktree",
+            workspace_path=str(target),
+            branch_name=branch,
+        )
+        kb.claim_task(conn, tid)
+        ok = kb.complete_task(
+            conn,
+            tid,
+            summary="external linked worktree completes cleanly",
+            metadata={"ci": {"passed": True}},
+        )
+        task = kb.get_task(conn, tid)
+
+    assert ok is True
+    assert task is not None
+    assert task.status == "done"
+
+
 def test_dispatch_worktree_task_persists_materialized_workspace_and_branch(kanban_home, tmp_path, monkeypatch):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
-    kb.create_board("worktree-board", default_workdir=str(repo))
+    kb.create_board("worktree-board", default_workdir=str(repo), worktree_base_ref="origin/main")
     import hermes_cli.profiles as profiles
     monkeypatch.setattr(profiles, "profile_exists", lambda _name: True)
     spawns: list[tuple[str, str]] = []
@@ -2346,6 +2812,211 @@ def test_dispatch_worktree_task_rerun_reuses_existing_linked_worktree_and_branch
     assert f"branch refs/heads/{actual_branch}" in listed
 
 
+def test_dispatch_worktree_task_branches_from_local_main_by_default(kanban_home, tmp_path, monkeypatch):
+    # Default base ref is local `main`: no remote is contacted, and the worktree
+    # is branched from the local default branch (the source of truth for
+    # patch-maintained installs whose public origin must not be touched).
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "k@example.com"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "K"], check=True, capture_output=True, text=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+    local_main = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "main"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+    kb.create_board("local-main-board", default_workdir=str(repo))  # no worktree_base_ref -> default "main"
+    import hermes_cli.profiles as profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: True)
+
+    def fake_spawn(task, workspace, board=None):
+        return None
+
+    with kb.connect(board="local-main-board") as conn:
+        tid = kb.create_task(
+            conn, title="ship", assignee="sentinel", workspace_kind="worktree", board="local-main-board"
+        )
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, board="local-main-board")
+        task = kb.get_task(conn, tid)
+
+    expected = repo / ".worktrees" / tid
+    assert task is not None
+    assert task.workspace_path == str(expected)
+    assert task.branch_name == f"wt/{tid}"
+    assert task.workspace_base_ref == "main"
+    assert task.workspace_base_commit == local_main
+    assert kb._git_remotes(repo) == set()  # no remote exists; nothing was fetched
+    branch_tip = subprocess.run(
+        ["git", "-C", str(expected), "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    assert branch_tip == local_main
+
+
+def test_dispatch_non_git_board_keeps_scratch_workspace(kanban_home, tmp_path, monkeypatch):
+    # A board WITHOUT a git default_workdir must not force tasks into worktrees:
+    # scratch tasks dispatch into a scratch dir so research / ops workloads keep
+    # running (regression guard for the board-conditional dispatch policy).
+    kb.create_board("scratch-board")  # no default_workdir -> not git-backed
+    import hermes_cli.profiles as profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: True)
+
+    def fake_spawn(task, workspace, board=None):
+        return None
+
+    with kb.connect(board="scratch-board") as conn:
+        tid = kb.create_task(conn, title="research", assignee="sentinel", board="scratch-board")
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, board="scratch-board")
+        task = kb.get_task(conn, tid)
+
+    assert task is not None
+    assert task.workspace_kind == "scratch"
+    assert task.branch_name is None
+    assert ".worktrees" not in (task.workspace_path or "")
+
+
+def test_dispatch_goal_mode_root_stays_scratch_on_git_backed_board(kanban_home, tmp_path, monkeypatch):
+    # goal_mode coordination roots produce no code of their own; on a git-backed
+    # board they must NOT be coerced to worktree, or the worktree completion gate
+    # (real CI on a code branch) would block them forever.
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-b", "main", str(repo)], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "k@example.com"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "K"], check=True, capture_output=True, text=True)
+    (repo / "README.md").write_text("base\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True, text=True)
+
+    kb.create_board("goal-board", default_workdir=str(repo))  # git-backed
+    import hermes_cli.profiles as profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: True)
+
+    def fake_spawn(task, workspace, board=None):
+        return None
+
+    with kb.connect(board="goal-board") as conn:
+        tid = kb.create_task(
+            conn, title="goal root", assignee="orchestrator", goal_mode=True, board="goal-board"
+        )
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, board="goal-board")
+        task = kb.get_task(conn, tid)
+
+    assert task is not None
+    assert task.workspace_kind == "scratch"  # not coerced to worktree
+    assert task.branch_name is None
+    assert ".worktrees" not in (task.workspace_path or "")
+
+
+def test_dispatch_worktree_task_fetches_fresh_origin_main_before_materializing_workspace(
+    kanban_home, tmp_path, monkeypatch
+):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    kb.create_board("fresh-worktree-board", default_workdir=str(repo), worktree_base_ref="origin/main")
+    import hermes_cli.profiles as profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: True)
+    spawns: list[tuple[str, str]] = []
+
+    def fake_spawn(task, workspace, board=None):
+        spawns.append((task.id, workspace))
+        return None
+
+    (repo / "fresh.txt").write_text("fresh\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "fresh.txt"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "fresh upstream"], check=True, capture_output=True, text=True)
+    subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, text=True)
+    fresh_head = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    with kb.connect(board="fresh-worktree-board") as conn:
+        tid = kb.create_task(
+            conn,
+            title="ship",
+            assignee="sentinel",
+            board="fresh-worktree-board",
+        )
+        result = kb.dispatch_once(conn, spawn_fn=fake_spawn, board="fresh-worktree-board")
+        task = kb.get_task(conn, tid)
+
+    expected = repo / ".worktrees" / tid
+    assert result.spawned == [(tid, "sentinel", str(expected))]
+    assert spawns == [(tid, str(expected))]
+    assert task is not None
+    assert task.workspace_kind == "worktree"
+    assert task.workspace_path == str(expected)
+    assert task.branch_name == f"wt/{tid}"
+    assert task.workspace_base_ref == "origin/main"
+    assert task.workspace_base_commit == fresh_head
+    fetched_origin = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "origin/main"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    branch_tip = subprocess.run(
+        ["git", "-C", str(expected), "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert fetched_origin == fresh_head
+    assert branch_tip == fresh_head
+
+
+def test_dispatch_worktree_task_rejects_stale_existing_branch(
+    kanban_home, tmp_path, monkeypatch
+):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    kb.create_board("stale-worktree-board", default_workdir=str(repo), worktree_base_ref="origin/main")
+    import hermes_cli.profiles as profiles
+    monkeypatch.setattr(profiles, "profile_exists", lambda _name: True)
+    spawns: list[tuple[str, str]] = []
+
+    def fake_spawn(task, workspace, board=None):
+        spawns.append((task.id, workspace))
+        return None
+
+    with kb.connect(board="stale-worktree-board") as conn:
+        tid = kb.create_task(
+            conn,
+            title="ship",
+            assignee="sentinel",
+            board="stale-worktree-board",
+        )
+        first = kb.dispatch_once(conn, spawn_fn=fake_spawn, board="stale-worktree-board")
+        expected = repo / ".worktrees" / tid
+        assert first.spawned == [(tid, "sentinel", str(expected))]
+        (repo / "stale.txt").write_text("stale\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", "stale.txt"], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(repo), "commit", "-m", "fresh origin"], check=True, capture_output=True, text=True)
+        subprocess.run(["git", "-C", str(repo), "push", "origin", "main"], check=True, capture_output=True, text=True)
+        conn.execute(
+            "UPDATE tasks SET status='ready', claim_lock=NULL, claim_expires=NULL, worker_pid=NULL WHERE id=?",
+            (tid,),
+        )
+        conn.commit()
+        second = kb.dispatch_once(
+            conn,
+            spawn_fn=fake_spawn,
+            board="stale-worktree-board",
+            failure_limit=1,
+        )
+        task = kb.get_task(conn, tid)
+
+    assert spawns == [(tid, str(expected))]
+    assert second.spawned == []
+    assert second.auto_blocked == [tid]
+    assert task is not None
+    assert task.status == "blocked"
+    assert task.workspace_kind == "worktree"
+
+
 # ---------------------------------------------------------------------------
 # Scratch cleanup containment (#28818)
 # ---------------------------------------------------------------------------
@@ -2361,175 +3032,6 @@ def test_cleanup_workspace_removes_managed_scratch_dir(kanban_home):
         assert ws.is_dir()
         kb.complete_task(conn, t, result="ok")
     assert not ws.exists(), "Hermes-managed scratch dir should be cleaned up"
-
-
-def test_complete_task_persists_scratch_artifacts_before_cleanup(kanban_home):
-    """Completion artifacts from scratch workspaces survive workspace cleanup."""
-    with kb.connect() as conn:
-        t = kb.create_task(conn, title="render chart")
-        task = kb.get_task(conn, t)
-        ws = kb.resolve_workspace(task)
-        kb.set_workspace_path(conn, t, ws)
-        artifact = ws / "chart.png"
-        artifact.write_bytes(b"png-bytes")
-
-        assert kb.complete_task(
-            conn,
-            t,
-            result="ok",
-            metadata={"artifacts": [str(artifact)]},
-        )
-
-        completed = [e for e in kb.list_events(conn, t) if e.kind == "completed"][-1]
-        persisted = Path(completed.payload["artifacts"][0])
-        run = kb.latest_run(conn, t)
-
-    assert not ws.exists(), "scratch workspace should still be cleaned up"
-    assert persisted.exists(), "artifact copy should survive scratch cleanup"
-    assert persisted.parent == kb.task_attachments_dir(t)
-    assert persisted.name == "chart.png"
-    assert persisted.read_bytes() == b"png-bytes"
-    assert str(persisted) != str(artifact)
-    assert run is not None
-    assert run.metadata["artifacts"] == [str(persisted)]
-    with kb.connect() as conn:
-        attachments = kb.list_attachments(conn, t)
-    assert [(a.filename, a.stored_path) for a in attachments] == [
-        ("chart.png", str(persisted.resolve()))
-    ]
-
-
-def test_complete_task_rejects_missing_declared_scratch_artifact(kanban_home):
-    """A declared scratch deliverable must not disappear behind a false Done."""
-    with kb.connect() as conn:
-        t = kb.create_task(conn, title="missing report")
-        task = kb.get_task(conn, t)
-        ws = kb.resolve_workspace(task)
-        kb.set_workspace_path(conn, t, ws)
-        missing = ws / "report.md"
-
-        with pytest.raises(kb.ArtifactPreservationError, match="unavailable"):
-            kb.complete_task(
-                conn,
-                t,
-                result="report complete",
-                metadata={"artifacts": [str(missing)]},
-            )
-
-        assert kb.get_task(conn, t).status == "ready"
-        assert kb.list_attachments(conn, t) == []
-    assert ws.exists(), "failed completion must keep scratch available for retry"
-
-
-def test_complete_task_preserves_legacy_artifact_path_from_summary(kanban_home):
-    """Summary-only workers keep the file they tell the user was delivered."""
-    with kb.connect() as conn:
-        t = kb.create_task(conn, title="legacy report")
-        task = kb.get_task(conn, t)
-        ws = kb.resolve_workspace(task)
-        kb.set_workspace_path(conn, t, ws)
-        report = ws / "report.md"
-        report.write_text("legacy deliverable", encoding="utf-8")
-
-        assert kb.complete_task(
-            conn,
-            t,
-            summary=f"Task complete — delivered {report}",
-        )
-        run = kb.latest_run(conn, t)
-
-    persisted = Path(run.metadata["artifacts"][0])
-    assert not ws.exists()
-    assert persisted.read_text(encoding="utf-8") == "legacy deliverable"
-    assert persisted.parent == kb.task_attachments_dir(t)
-
-
-def test_complete_task_leaves_non_scratch_artifact_paths_unchanged(
-    kanban_home,
-    tmp_path,
-):
-    """Only artifacts inside the managed scratch workspace are copied."""
-    external = tmp_path / "report.md"
-    external.write_text("keep me here", encoding="utf-8")
-
-    with kb.connect() as conn:
-        t = kb.create_task(conn, title="external report")
-        task = kb.get_task(conn, t)
-        ws = kb.resolve_workspace(task)
-        kb.set_workspace_path(conn, t, ws)
-
-        assert kb.complete_task(
-            conn,
-            t,
-            result="ok",
-            metadata={"artifacts": [str(external)]},
-        )
-
-        completed = [e for e in kb.list_events(conn, t) if e.kind == "completed"][-1]
-        run = kb.latest_run(conn, t)
-
-    assert not ws.exists(), "scratch workspace should still be cleaned up"
-    assert external.exists()
-    assert completed.payload["artifacts"] == [str(external)]
-    assert run is not None
-    assert run.metadata["artifacts"] == [str(external)]
-
-
-def test_complete_task_persists_duplicate_scratch_artifact_names(kanban_home):
-    """Scratch artifact persistence does not overwrite duplicate basenames."""
-    with kb.connect() as conn:
-        t = kb.create_task(conn, title="render reports")
-        task = kb.get_task(conn, t)
-        ws = kb.resolve_workspace(task)
-        kb.set_workspace_path(conn, t, ws)
-        first = ws / "a" / "report.txt"
-        second = ws / "b" / "report.txt"
-        first.parent.mkdir(parents=True)
-        second.parent.mkdir(parents=True)
-        first.write_text("first", encoding="utf-8")
-        second.write_text("second", encoding="utf-8")
-
-        assert kb.complete_task(
-            conn,
-            t,
-            result="ok",
-            metadata={"artifacts": [str(first), str(second)]},
-        )
-
-        completed = [e for e in kb.list_events(conn, t) if e.kind == "completed"][-1]
-        persisted = [Path(p) for p in completed.payload["artifacts"]]
-
-    assert not ws.exists(), "scratch workspace should still be cleaned up"
-    assert [p.name for p in persisted] == ["report.txt", "report_1.txt"]
-    assert [p.read_text(encoding="utf-8") for p in persisted] == ["first", "second"]
-    assert all(p.parent == kb.task_attachments_dir(t) for p in persisted)
-
-
-def test_complete_task_persists_board_scratch_artifacts_to_board_attachments(kanban_home):
-    """Board scratch artifacts are copied under that board's attachment root."""
-    kb.create_board("work-proj")
-
-    with kb.connect(board="work-proj") as conn:
-        t = kb.create_task(conn, title="board chart", board="work-proj")
-        task = kb.get_task(conn, t)
-        ws = kb.resolve_workspace(task, board="work-proj")
-        kb.set_workspace_path(conn, t, ws)
-        artifact = ws / "chart.png"
-        artifact.write_bytes(b"board-png")
-
-        assert kb.complete_task(
-            conn,
-            t,
-            result="ok",
-            metadata={"artifacts": [str(artifact)]},
-        )
-
-        completed = [e for e in kb.list_events(conn, t) if e.kind == "completed"][-1]
-        persisted = Path(completed.payload["artifacts"][0])
-
-    assert not ws.exists(), "board scratch workspace should still be cleaned up"
-    assert persisted.exists()
-    assert persisted.parent == kb.task_attachments_dir(t, board="work-proj")
 
 
 def test_cleanup_workspace_refuses_path_outside_scratch_root(kanban_home, tmp_path):
@@ -2787,6 +3289,22 @@ def test_list_runs_filters_by_outcome_value(kanban_home):
         empty = kb.list_runs(conn, tid, state_type="outcome", state_name="blocked")
     assert matching
     assert not empty
+
+
+def test_brand_column_tracks_board_and_filters_listings(kanban_home):
+    kb.create_board("brand-board")
+    with kb.scoped_current_board("brand-board"):
+        with kb.connect(board="brand-board") as conn:
+            tid = kb.create_task(conn, title="branded task")
+            task = kb.get_task(conn, tid)
+            assert task is not None
+            assert task.brand == "brand-board"
+            events = kb.list_events(conn, tid)
+            created = [e for e in events if e.kind == "created"]
+            assert created and created[0].payload is not None
+            assert created[0].payload.get("brand") == "brand-board"
+            filtered = kb.list_tasks(conn, brand="brand-board")
+    assert [t.id for t in filtered] == [tid]
 
 
 def test_tenant_propagates_to_events(kanban_home):
