@@ -240,6 +240,38 @@ class TestCronjobRequirements:
         assert check_cronjob_requirements() is False
 
 
+class TestProfileScopedCronStorage:
+    def test_uses_active_profile_home_override(self, tmp_path, monkeypatch):
+        """A profile-scoped session must not write jobs into its launch profile."""
+        from cron import jobs as cron_jobs
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+
+        launch_home = tmp_path / "launch"
+        profile_home = tmp_path / "profiles" / "worker"
+        monkeypatch.setattr(cron_jobs, "HERMES_DIR", launch_home)
+        monkeypatch.setattr(cron_jobs, "CRON_DIR", launch_home / "cron")
+        monkeypatch.setattr(cron_jobs, "JOBS_FILE", launch_home / "cron" / "jobs.json")
+        monkeypatch.setattr(cron_jobs, "OUTPUT_DIR", launch_home / "cron" / "output")
+
+        token = set_hermes_home_override(profile_home)
+        try:
+            with cron_jobs.use_cron_store(profile_home):
+                created = json.loads(
+                    cronjob(
+                        action="create",
+                        prompt="Check profile isolation",
+                        schedule="every 1h",
+                        name="Profile Isolation",
+                    )
+                )
+        finally:
+            reset_hermes_home_override(token)
+
+        assert created["success"] is True
+        assert (profile_home / "cron" / "jobs.json").is_file()
+        assert not (launch_home / "cron" / "jobs.json").exists()
+
+
 class TestUnifiedCronjobTool:
     @pytest.fixture(autouse=True)
     def _setup_cron_dir(self, tmp_path, monkeypatch):
