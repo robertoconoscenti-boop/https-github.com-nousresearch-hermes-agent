@@ -247,20 +247,35 @@ class TestPeerLookupHelpers:
         assert result == ["Role: user"]
         assistant_peer.set_card.assert_called_once_with(["Role: user"], target=session.user_peer_id)
 
-    def test_search_context_uses_assistant_perspective_with_target(self):
+    def test_search_context_merges_assistant_and_target_self_scopes(self):
         mgr, session = self._make_cached_manager()
         assistant_peer = MagicMock()
         assistant_peer.context.return_value = SimpleNamespace(
-            representation="Robert runs neuralancer",
+            representation="Assistant observed Robert runs neuralancer",
             peer_card=["Location: Melbourne"],
         )
-        mgr._get_or_create_peer = MagicMock(return_value=assistant_peer)
+        user_peer = MagicMock()
+        user_peer.context.return_value = SimpleNamespace(
+            representation="Robert self-scope context",
+            peer_card=["Prefers: concise answers"],
+        )
+
+        def _peer(peer_id: str) -> MagicMock:
+            return assistant_peer if peer_id == session.assistant_peer_id else user_peer
+
+        mgr._get_or_create_peer = MagicMock(side_effect=_peer)
 
         result = mgr.search_context(session.key, "neuralancer")
 
-        assert "Robert runs neuralancer" in result
+        assert "Assistant observed Robert runs neuralancer" in result
         assert "- Location: Melbourne" in result
+        assert "Robert self-scope context" in result
+        assert "- Prefers: concise answers" in result
         assistant_peer.context.assert_called_once_with(
+            target=session.user_peer_id,
+            search_query="neuralancer",
+        )
+        user_peer.context.assert_called_once_with(
             target=session.user_peer_id,
             search_query="neuralancer",
         )
@@ -292,6 +307,25 @@ class TestPeerLookupHelpers:
         result = mgr.search_context(session.key, "assistant", peer=session.assistant_peer_id)
 
         assert "Assistant self context" in result
+        ai_peer.context.assert_called_once_with(
+            target=session.assistant_peer_id,
+            search_query="assistant",
+        )
+
+    def test_search_context_ai_alias_skips_duplicate_self_scope_fetch(self):
+        mgr, session = self._make_cached_manager()
+        ai_peer = MagicMock()
+        ai_peer.context.return_value = SimpleNamespace(
+            representation="Assistant self context",
+            peer_card=["Role: Assistant"],
+        )
+        mgr._get_or_create_peer = MagicMock(return_value=ai_peer)
+
+        result = mgr.search_context(session.key, "assistant", peer="ai")
+
+        assert result.count("Assistant self context") == 1
+        assert result.count("- Role: Assistant") == 1
+        mgr._get_or_create_peer.assert_called_once_with(session.assistant_peer_id)
         ai_peer.context.assert_called_once_with(
             target=session.assistant_peer_id,
             search_query="assistant",
