@@ -2482,6 +2482,79 @@ def _guard_job_credential_exfil(job: dict) -> None:
         raise RuntimeError(f"Cron job '{job_id}' blocked for safety: {err}")
 
 
+def _normalize_cron_session_mode(job: dict) -> str:
+    """Return the cron execution session mode for a stored job.
+
+    Backward-compatible default is ``fresh``: each tick gets its own visible
+    run session. ``reuse`` keeps a stable cron-owned session per job. A
+    ``target_session_id`` means the cron tick is an injected continuation of an
+    existing user/profile session.
+    """
+    if job.get("target_session_id"):
+        return "target"
+    raw = str(job.get("session_mode") or "").strip().lower()
+    if not raw and job.get("session_reuse") is True:
+        raw = "reuse"
+    aliases = {
+        "": "fresh",
+        "new": "fresh",
+        "fresh": "fresh",
+        "isolated": "fresh",
+        "reuse": "reuse",
+        "reused": "reuse",
+        "continue": "reuse",
+        "continuation": "reuse",
+        "target": "target",
+        "inject": "target",
+        "injected": "target",
+    }
+    return aliases.get(raw, "fresh")
+
+
+def _resolve_cron_execution_session(
+    job: dict,
+    session_db,
+) -> tuple[str, Optional[list[dict]], bool]:
+    """Resolve ``(session_id, history, cron_owned)`` for a cron agent run."""
+    job_id = job["id"]
+    mode = _normalize_cron_session_mode(job)
+    if mode == "fresh":
+        return (
+            f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}",
+            None,
+            True,
+        )
+
+    if session_db is None:
+        raise RuntimeError(
+            f"Cron job '{job_id}' requested session_mode={mode!r}, but the "
+            "SQLite session store is unavailable."
+        )
+
+    if mode == "target":
+        requested = str(job.get("target_session_id") or "").strip()
+        if not requested:
+            raise RuntimeError(
+                f"Cron job '{job_id}' has session_mode='target' but no target_session_id."
+            )
+        resolved = session_db.resolve_resume_session_id(requested)
+        if not session_db.get_session(resolved):
+            raise RuntimeError(
+                f"Cron job '{job_id}' target_session_id {requested!r} does not exist."
+            )
+        session_db.reopen_session(resolved)
+        return resolved, session_db.get_messages_as_conversation(resolved), False
+
+    session_id = f"cron_{job_id}"
+    if session_db.get_session(session_id):
+        session_id = session_db.resolve_resume_session_id(session_id)
+        session_db.reopen_session(session_id)
+        history = session_db.get_messages_as_conversation(session_id)
+    else:
+        history = None
+    return session_id, history, True
+
+
 def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None
 ) -> tuple[bool, str, str, Optional[str]]:
@@ -2675,7 +2748,9 @@ def run_job(
         logger.info("Job '%s': script produced no output, skipping AI call.", job_name)
         return True, "", SILENT_MARKER, None
     origin = _resolve_origin(job)
-    _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+    _cron_session_id, _cron_session_history, _cron_owns_session = (
+        _resolve_cron_execution_session(job, _session_db)
+    )
 
     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
     logger.info("Prompt: %s", prompt[:100])
@@ -3136,7 +3211,13 @@ def run_job(
         # env passthrough registrations) when the cron run hops into the worker
         # thread used for inactivity timeout monitoring.
         _cron_context = contextvars.copy_context()
-        _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
+        _cron_future = _cron_pool.submit(
+            _cron_context.run,
+            agent.run_conversation,
+            prompt,
+            None,
+            _cron_session_history,
+        )
         _inactivity_timeout = False
         try:
             if _cron_inactivity_limit is None:
@@ -3334,22 +3415,32 @@ def run_job(
         for _var_name in _cron_delivery_vars:
             _VAR_MAP[_var_name].set("")
         if _session_db:
+            _agent_session_id = getattr(agent, "session_id", None)
+            _final_session_id = (
+                _agent_session_id
+                if isinstance(_agent_session_id, str) and _agent_session_id.strip()
+                else _cron_session_id
+            )
             # Title the cron session from the job (name → short prompt → id) so
             # sidebars/history show a meaningful label instead of the injected
             # "[IMPORTANT: …]" hint that is the session's first message. Set here
             # (not at create time) so the agent's own INSERT keeps model /
-            # system_prompt; this only UPDATEs the title column. The run-time
-            # suffix keeps it unique against the sessions.title index across runs.
-            try:
-                _title_base = " ".join(job_name.split())[:60].strip() or f"cron {job_id}"
-                _cron_title = f"{_title_base} · {_hermes_now().strftime('%b %d %H:%M')}"
-                _session_db.set_session_title(_cron_session_id, _cron_title)
-            except (Exception, KeyboardInterrupt) as e:
-                logger.debug("Job '%s': failed to set cron session title: %s", job_id, e)
-            try:
-                _session_db.end_session(_cron_session_id, "cron_complete")
-            except (Exception, KeyboardInterrupt) as e:
-                logger.debug("Job '%s': failed to end session: %s", job_id, e)
+            # system_prompt; this only UPDATEs the title column. Explicit target
+            # sessions are user-owned, so never retitle or end them from cron.
+            if _cron_owns_session:
+                try:
+                    _title_base = " ".join(job_name.split())[:60].strip() or f"cron {job_id}"
+                    if _normalize_cron_session_mode(job) == "reuse":
+                        _cron_title = f"{_title_base} · recurring cron"
+                    else:
+                        _cron_title = f"{_title_base} · {_hermes_now().strftime('%b %d %H:%M')}"
+                    _session_db.set_session_title(_final_session_id, _cron_title)
+                except (Exception, KeyboardInterrupt) as e:
+                    logger.debug("Job '%s': failed to set cron session title: %s", job_id, e)
+                try:
+                    _session_db.end_session(_final_session_id, "cron_complete")
+                except (Exception, KeyboardInterrupt) as e:
+                    logger.debug("Job '%s': failed to end session: %s", job_id, e)
             try:
                 _session_db.close()
             except (Exception, KeyboardInterrupt) as e:

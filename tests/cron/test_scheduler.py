@@ -1003,6 +1003,95 @@ class TestRunJobSessionPersistence:
         fake_db.close.assert_called_once()
         mock_agent.close.assert_called_once()
 
+    def test_run_job_reuse_mode_continues_stable_cron_session(self, tmp_path):
+        job = {
+            "id": "test-job",
+            "name": "test",
+            "prompt": "hello",
+            "session_mode": "reuse",
+        }
+        history = [{"role": "user", "content": "previous tick"}]
+        fake_db = MagicMock()
+        fake_db.get_session.return_value = {"id": "cron_test-job"}
+        fake_db.resolve_resume_session_id.return_value = "cron_test-job"
+        fake_db.get_messages_as_conversation.return_value = history
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value={
+                     "api_key": "test-key",
+                     "base_url": "https://example.invalid/v1",
+                     "provider": "openrouter",
+                     "api_mode": "chat_completions",
+                 },
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, _output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == "ok"
+        kwargs = mock_agent_cls.call_args.kwargs
+        assert kwargs["session_id"] == "cron_test-job"
+        call_args = mock_agent.run_conversation.call_args.args
+        assert call_args[2] == history
+        fake_db.reopen_session.assert_called_once_with("cron_test-job")
+        fake_db.end_session.assert_called_once_with("cron_test-job", "cron_complete")
+
+    def test_run_job_target_session_injects_without_taking_ownership(self, tmp_path):
+        job = {
+            "id": "test-job",
+            "name": "test",
+            "prompt": "inspect the board",
+            "target_session_id": "main-session",
+        }
+        history = [{"role": "assistant", "content": "prior orchestrator context"}]
+        fake_db = MagicMock()
+        fake_db.resolve_resume_session_id.return_value = "main-session"
+        fake_db.get_session.return_value = {"id": "main-session"}
+        fake_db.get_messages_as_conversation.return_value = history
+
+        with patch("cron.scheduler._hermes_home", tmp_path), \
+             patch("cron.scheduler._resolve_origin", return_value=None), \
+             patch("hermes_cli.env_loader.load_hermes_dotenv"), \
+             patch("hermes_cli.env_loader.reset_secret_source_cache"), \
+             patch("hermes_state.SessionDB", return_value=fake_db), \
+             patch(
+                 "hermes_cli.runtime_provider.resolve_runtime_provider",
+                 return_value={
+                     "api_key": "test-key",
+                     "base_url": "https://example.invalid/v1",
+                     "provider": "openrouter",
+                     "api_mode": "chat_completions",
+                 },
+             ), \
+             patch("run_agent.AIAgent") as mock_agent_cls:
+            mock_agent = MagicMock()
+            mock_agent.run_conversation.return_value = {"final_response": "ok"}
+            mock_agent_cls.return_value = mock_agent
+
+            success, _output, final_response, error = run_job(job)
+
+        assert success is True
+        assert error is None
+        assert final_response == "ok"
+        kwargs = mock_agent_cls.call_args.kwargs
+        assert kwargs["session_id"] == "main-session"
+        call_args = mock_agent.run_conversation.call_args.args
+        assert call_args[2] == history
+        fake_db.reopen_session.assert_called_once_with("main-session")
+        fake_db.set_session_title.assert_not_called()
+        fake_db.end_session.assert_not_called()
+
     def test_run_job_suppresses_empty_turn_explainer(self, tmp_path):
         """An empty model turn becomes the '⚠️ No reply…' explainer (#34452).
         For cron, that abnormal-empty explainer must be treated as empty so it
@@ -2317,9 +2406,11 @@ class TestRunJobSkillBacked:
             register_env_passthrough(["NOTION_API_KEY"])
             return json.dumps({"success": True, "content": "# notion\nUse Notion."})
 
-        def _run_conversation(prompt):
+        def _run_conversation(prompt, system_message=None, conversation_history=None):
             from tools.env_passthrough import get_all_passthrough
 
+            assert prompt
+            assert system_message is None
             assert "NOTION_API_KEY" in get_all_passthrough()
             return {"final_response": "ok"}
 
@@ -2375,9 +2466,11 @@ class TestRunJobSkillBacked:
             register_credential_file("credentials/google_token.json")
             return json.dumps({"success": True, "content": "# google-workspace\nUse Google."})
 
-        def _run_conversation(prompt):
+        def _run_conversation(prompt, system_message=None, conversation_history=None):
             from tools.credential_files import _get_registered
 
+            assert prompt
+            assert system_message is None
             registered = _get_registered()
             assert registered, "credential files must be visible in worker thread"
             assert any("google_token.json" in v for v in registered.values())
