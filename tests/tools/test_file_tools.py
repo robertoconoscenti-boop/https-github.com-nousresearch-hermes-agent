@@ -236,6 +236,36 @@ class TestPatchHandler:
         assert "Unknown mode" in result["error"]
 
     @patch("tools.file_tools._get_file_ops")
+    def test_replace_mode_missing_strings_offers_patch_mode(self, mock_get):
+        """A model that cannot reproduce old_string must be told what to do next.
+
+        The schema cannot express per-mode required params (anyOf/oneOf breaks
+        providers — see TestPatchSchemaShape), so a half-formed replace call lands
+        here at runtime. A bare "required" error is a dead end: the model retries
+        blindly and escapes by rewriting the whole file with write_file, destroying
+        indentation. The error must name the working alternative.
+        """
+        from tools.file_tools import patch_tool
+
+        result = json.loads(patch_tool(mode="replace", path="f.py", old_string=None))
+        assert "error" in result
+        err = result["error"]
+        assert "mode='patch'" in err, "must point at the V4A alternative"
+        assert "*** Begin Patch" in err, "must show the format it is asking for"
+        assert "not rewrite" in err.lower(), "must forbid the whole-file escape hatch"
+
+    @patch("tools.file_tools._get_file_ops")
+    def test_replace_mode_identical_strings_errors(self, mock_get):
+        """old_string == new_string is a silent no-op the model reports as success."""
+        from tools.file_tools import patch_tool
+
+        result = json.loads(
+            patch_tool(mode="replace", path="f.py", old_string="x", new_string="x")
+        )
+        assert "error" in result
+        assert "identical" in result["error"]
+
+    @patch("tools.file_tools._get_file_ops")
     def test_patch_v4a_rejects_traversal_in_update_header(self, mock_get):
         """V4A '*** Update File:' headers come from patch content, which can
         carry prompt-injection-controlled paths (skill content, web extract).

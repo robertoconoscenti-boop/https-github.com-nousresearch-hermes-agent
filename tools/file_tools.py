@@ -1859,7 +1859,28 @@ def patch_tool(mode: str = "replace", path: str = None, old_string: str = None,
                 if not path:
                     return tool_error("path required")
                 if old_string is None or new_string is None:
-                    return tool_error("old_string and new_string required")
+                    # The schema cannot enforce per-mode required params (schema_sanitizer
+                    # strips top-level anyOf/oneOf), so a model can reach here with a
+                    # half-formed replace call. A bare "required" error is a dead end: the
+                    # model retries, fails, and escapes by rewriting the whole file with
+                    # write_file — destroying indentation. Hand it the working alternative.
+                    return tool_error(
+                        "replace mode requires BOTH old_string and new_string. "
+                        "If you cannot reproduce the original text exactly, do NOT rewrite "
+                        "the file — re-issue this call with mode='patch' and a V4A diff:\n"
+                        "*** Begin Patch\n"
+                        "*** Update File: <path>\n"
+                        "@@ context hint @@\n"
+                        " unchanged line\n"
+                        "-removed line\n"
+                        "+added line\n"
+                        "*** End Patch"
+                    )
+                if old_string == new_string:
+                    return tool_error(
+                        "old_string and new_string are identical — this edit would do nothing. "
+                        "Supply the actual replacement text, or use mode='patch' with a V4A diff."
+                    )
                 # Pass the resolved ABSOLUTE path to the shell layer so it
                 # operates on the exact file the tool layer resolved — the
                 # shell's own cwd may differ (worktree-cwd bug), and a relative
@@ -2074,13 +2095,25 @@ WRITE_FILE_SCHEMA = {
 PATCH_SCHEMA = {
     "name": "patch",
     "description": (
-        "Targeted find-and-replace edits in files. Use this instead of sed/awk in terminal. "
-        "Uses fuzzy matching (9 strategies) so minor whitespace/indentation differences won't break it. "
-        "Returns a unified diff. Auto-runs syntax checks after editing.\n\n"
-        "REPLACE MODE (mode='replace', default): find a unique string and replace it. "
-        "REQUIRED PARAMETERS: mode, path, old_string, new_string.\n"
-        "PATCH MODE (mode='patch'): apply V4A multi-file patches for bulk changes. "
-        "REQUIRED PARAMETERS: mode, patch."
+        "Edit files. Use this instead of sed/awk in terminal. Returns a unified diff. "
+        "Auto-runs syntax checks after editing.\n\n"
+        "PATCH MODE (mode='patch') — PREFER THIS for source-code edits, multi-line changes, "
+        "and any edit where reproducing the original text exactly would be error-prone. "
+        "Supply a V4A diff; you do NOT need to echo the old text verbatim. "
+        "REQUIRED PARAMETERS: mode, patch.\n"
+        "  *** Begin Patch\n"
+        "  *** Update File: path/to/file\n"
+        "  @@ context hint @@\n"
+        "   unchanged context line (leading space)\n"
+        "  -removed line\n"
+        "  +added line\n"
+        "  *** End Patch\n\n"
+        "REPLACE MODE (mode='replace') — for a single, short, unambiguous substring. "
+        "Uses fuzzy matching (9 strategies) so minor whitespace differences won't break it, but you "
+        "MUST still supply old_string and new_string, and they must differ. "
+        "REQUIRED PARAMETERS: mode, path, old_string, new_string.\n\n"
+        "If you cannot construct old_string exactly, use mode='patch' instead. "
+        "NEVER rewrite an entire file to work around this — that destroys formatting."
     ),
     "parameters": {
         "type": "object",
@@ -2118,6 +2151,11 @@ PATCH_SCHEMA = {
                 "default": False,
             },
         },
+        # NOTE: no anyOf/oneOf here — see tests/tools/test_file_tools.py::
+        # TestPatchSchemaShape. Per-mode required sets break Anthropic, Fireworks and the
+        # Moonshot/Kimi sanitizer. Description-level guidance (above) plus an actionable
+        # runtime error (in patch_tool) are the provider-safe way to steer a model that
+        # arrives here with a half-formed replace call.
         "required": ["mode"],
     },
 }
