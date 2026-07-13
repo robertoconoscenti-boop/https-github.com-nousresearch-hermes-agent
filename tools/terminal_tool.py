@@ -254,6 +254,7 @@ def _reset_cached_sudo_passwords() -> None:
 # Dangerous command detection + approval now consolidated in tools/approval.py
 from tools.approval import (
     check_all_command_guards as _check_all_guards_impl,
+    check_critical_command_guard as _check_critical_command_guard,
 )
 
 
@@ -2278,6 +2279,12 @@ def terminal_tool(
         # an approved command can't be SIGINT-killed by a bit that landed during
         # the approval-wait (see clear_current_thread_interrupt).
         _approved_run = bool(force)
+
+        # Hardline floor - must fire even when force=True or mode=off, because
+        # the user cannot have knowingly consented to nuke the disk/host.
+        if _hardline_result := _check_critical_command_guard(command):
+            return json.dumps(_hardline_result, default=str, ensure_ascii=False)
+
         if not force:
             approval = _check_all_guards(
                 command, env_type,

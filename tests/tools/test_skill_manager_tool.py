@@ -365,6 +365,27 @@ word word
         assert "escapes" in result["error"].lower()
         assert outside_file.read_text() == "old text here"
 
+    def test_patch_identical_strings_rejected(self, tmp_path):
+        """PR #63879: Identical old_string == new_string is a no-op mistake."""
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            result = _patch_skill("my-skill", "Do the thing.", "Do the thing.")
+        assert result["success"] is False
+        assert "identical" in result["error"].lower() or "same" in result["error"].lower()
+
+    def test_patch_missing_old_string_gives_actionable_error(self, tmp_path):
+        """PR #63879: Missing old_string gives actionable error, not dead-end."""
+        with _skill_dir(tmp_path):
+            _create_skill("my-skill", VALID_SKILL_CONTENT)
+            result = _patch_skill("my-skill", "", "anything")
+        assert result["success"] is False
+        error_lower = result["error"].lower()
+        assert any(phrase in error_lower for phrase in [
+            "old_string is required", "required", "patch", "missing",
+        ])
+        # The error message should be helpful, not just "old_string is required"
+        assert len(result["error"]) > 30, f"Error too short: {result['error']}"
+
 
 class TestDeleteSkill:
     def test_delete_existing(self, tmp_path):
