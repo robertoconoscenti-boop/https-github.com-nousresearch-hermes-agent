@@ -5,7 +5,7 @@ import { Codicon } from '@/components/ui/codicon'
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu'
 import { RowButton } from '@/components/ui/row-button'
 import { SearchField } from '@/components/ui/search-field'
-import { translateNow } from '@/i18n'
+import { translateNow, useI18n } from '@/i18n'
 import { cn } from '@/lib/utils'
 
 import { OverlayView } from './overlay-view'
@@ -209,7 +209,10 @@ export interface PanelMenuItem {
 // (size-5 ghost trigger + kebab-vertical codicon + w-40 content). Hidden until
 // the row is hovered/focused (or the menu is open). Returns null with no items
 // (e.g. the default profile, which can't be renamed/deleted).
-export function PanelRowMenu({ items, label = 'Actions' }: { items: PanelMenuItem[]; label?: string }) {
+export function PanelRowMenu({ items, label }: { items: PanelMenuItem[]; label?: string }) {
+  const { t } = useI18n()
+  const menuLabel = label ?? t.assistant.thread.moreActions
+
   if (items.length === 0) {
     return null
   }
@@ -218,10 +221,10 @@ export function PanelRowMenu({ items, label = 'Actions' }: { items: PanelMenuIte
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
         <Button
-          aria-label={label}
+          aria-label={menuLabel}
           className="size-5 rounded-[4px] bg-transparent text-(--ui-text-tertiary) opacity-0 transition-colors duration-100 hover:bg-(--ui-control-active-background) hover:text-foreground focus-visible:opacity-100 focus-visible:ring-0 group-hover/row:opacity-100 data-[state=open]:bg-(--ui-control-active-background) data-[state=open]:text-foreground data-[state=open]:opacity-100 [&_svg]:size-3.5!"
           size="icon"
-          title={label}
+          title={menuLabel}
           variant="ghost"
         >
           <Codicon name="kebab-vertical" size="0.875rem" />
