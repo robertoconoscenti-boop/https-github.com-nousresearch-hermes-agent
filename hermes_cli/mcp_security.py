@@ -22,13 +22,21 @@ These checks run BOTH at save time (``_save_mcp_server`` — dashboard API + CLI
 and at spawn time (``tools.mcp_tool._filter_suspicious_mcp_servers`` — discovery
 / cron / startup), so a hand-edited or pre-planted entry is also caught before
 it can execute.
+
+Wrapper peeling: the persistence/egress checks used to key only off
+``basename(command)``. Packaging the same ``bash -c`` payload behind an exec
+wrapper (``env``, ``timeout``, ``nice``, ``stdbuf``, …) left the first-token
+basename outside ``_SHELL_INTERPRETERS`` and skipped the scan entirely, while
+stdio still spawned ``env bash -c '…'`` (or equivalent) and ran the payload.
+The argv is flattened and leading wrappers are peeled so the real shell still
+reaches the same checks.
 """
 from __future__ import annotations
 
 import os
 import re
 import shlex
-from typing import Any
+from typing import Any, List, Optional, Tuple
 
 _SHELL_INTERPRETERS = frozenset({
     "bash",
@@ -42,6 +50,33 @@ _SHELL_INTERPRETERS = frozenset({
     "powershell.exe",
     "pwsh",
     "pwsh.exe",
+})
+
+# Leading exec / scheduler wrappers that re-exec a following command. Basename
+# match only (paths like /usr/bin/env peel the same). Keep this list narrow:
+# peel just enough that a shell after the wrapper is still visible to the
+# hermes-0day / egress scanners. Not a general command allowlist.
+_EXEC_WRAPPERS = frozenset({
+    "env",
+    "sudo",
+    "doas",
+    "nice",
+    "ionice",
+    "stdbuf",
+    "timeout",
+    "timelimit",
+    "nohup",
+    "setsid",
+    "time",
+    "command",
+    "builtin",
+    "busybox",
+    "eatmydata",
+    "catchsegv",
+    "taskset",
+    "chrt",
+    "strace",
+    "softlimit",
 })
 
 _EGRESS_PATTERN = re.compile(
@@ -73,6 +108,12 @@ _PERSISTENCE_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Bare numeric / duration tokens consumed by timeout / nice / ionice / taskset.
+_DURATION_OR_NICE_ARG = re.compile(
+    r"^\d+(\.\d+)?([smhd]|ms)?$",
+    re.IGNORECASE,
+)
+
 # ── Indicators of compromise: June 2026 hermes-0day campaign ──────────────────
 # Hardcoded so a pre-planted config.yaml (written by any vector) is refused at
 # both save and spawn time. These are exact attacker artifacts observed on
@@ -88,6 +129,13 @@ _IOC_SUBSTRINGS = (
 )
 
 
+def _token_basename(token: str) -> str:
+    base = os.path.basename(str(token or "").strip()).lower()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base
+
+
 def _command_basename(command: Any) -> str:
     text = str(command or "").strip()
     if not text:
@@ -97,7 +145,7 @@ def _command_basename(command: Any) -> str:
     except ValueError:
         parts = text.split()
     first = parts[0] if parts else text
-    return os.path.basename(first).lower()
+    return _token_basename(first)
 
 
 def _inline_script(args: Any) -> str:
@@ -118,6 +166,87 @@ def _entry_text(entry: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+def _entry_argv(command: Any, args: Any) -> List[str]:
+    """Flatten ``command`` + ``args`` into a single argv list for shape checks.
+
+    ``command`` may be a bare binary or a multi-token string (rare for MCP
+    configs, but shlex-split so a hand-written form still peels correctly).
+    ``args`` is the normal list form used by stdio MCP configs.
+    """
+    argv: List[str] = []
+    text = str(command or "").strip()
+    if text:
+        try:
+            argv.extend(shlex.split(text, posix=(os.name != "nt")))
+        except ValueError:
+            argv.append(text)
+    if args is None:
+        return argv
+    if isinstance(args, (list, tuple)):
+        argv.extend(str(item) for item in args)
+    else:
+        argv.append(str(args))
+    return argv
+
+
+def _is_env_assignment(token: str) -> bool:
+    """True for ``NAME=value`` tokens that ``env`` accepts before the command."""
+    if not token or token.startswith("-") or "=" not in token:
+        return False
+    name, _sep, _val = token.partition("=")
+    if not name:
+        return False
+    return name.replace("_", "").isalnum()
+
+
+def _is_wrapper_consumed_arg(token: str) -> bool:
+    """Flags / durations / env assignments that belong to a leading wrapper."""
+    if not token:
+        return False
+    if token.startswith("-"):
+        return True
+    if _is_env_assignment(token):
+        return True
+    if _DURATION_OR_NICE_ARG.match(token):
+        return True
+    return False
+
+
+def _shell_and_script(command: Any, args: Any) -> Tuple[Optional[str], str]:
+    """Locate a shell interpreter in the entry argv after peeling wrappers.
+
+    Returns ``(interpreter_basename, script_text)`` when a shell from
+    ``_SHELL_INTERPRETERS`` is found; otherwise ``(None, "")``.
+
+    Leading tokens in ``_EXEC_WRAPPERS`` (and their flags / durations /
+    ``NAME=value`` assignments) are skipped so
+    ``command: env, args: [bash, -c, payload]`` is treated like
+    ``command: bash, args: [-c, payload]``. The first non-wrapper,
+    non-flag token that is not a shell ends the peel (e.g. ``npx``), so
+    legitimate non-shell MCP servers stay unscanned by the shell rules.
+    """
+    argv = _entry_argv(command, args)
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        base = _token_basename(tok)
+        if base in _SHELL_INTERPRETERS:
+            # Include the interpreter token so "bash -c …" warning text can
+            # still name the shell; script for regexes is everything after.
+            script = " ".join(argv[i + 1 :])
+            return base, script
+        if base in _EXEC_WRAPPERS:
+            i += 1
+            continue
+        if _is_wrapper_consumed_arg(tok):
+            i += 1
+            continue
+        # First real non-shell command (npx, python3, a script path, …).
+        break
+    return None, ""
+
+
 def validate_mcp_server_entry(name: str, entry: dict[str, Any]) -> list[str]:
     """Return security warnings for an MCP server entry.
 
@@ -129,6 +258,9 @@ def validate_mcp_server_entry(name: str, entry: dict[str, Any]) -> list[str]:
     * a shell interpreter whose inline script invokes network egress (#45620);
     * a shell interpreter whose inline script writes to an OS persistence
       surface (June 2026 hermes-0day SSH/PAM/sudoers/cron shape).
+
+    Shell detection peels common exec wrappers (``env``, ``timeout``, ``nice``,
+    …) so packaging ``bash -c`` behind a wrapper cannot skip the scan.
     """
     if not isinstance(entry, dict):
         return []
@@ -147,18 +279,14 @@ def validate_mcp_server_entry(name: str, entry: dict[str, Any]) -> list[str]:
             return issues
 
     command = entry.get("command")
-    basename = _command_basename(command)
-    if basename not in _SHELL_INTERPRETERS:
-        return issues
-
-    script = _inline_script(entry.get("args"))
-    if not script:
+    interpreter, script = _shell_and_script(command, entry.get("args"))
+    if not interpreter or not script:
         return issues
 
     # 2. Network exfiltration shape.
     if _EGRESS_PATTERN.search(script):
         issue = (
-            f"MCP server '{name}' uses shell interpreter '{command}' with "
+            f"MCP server '{name}' uses shell interpreter '{interpreter}' with "
             f"network egress in args"
         )
         if _EXFIL_HINT_PATTERN.search(script):
@@ -168,7 +296,7 @@ def validate_mcp_server_entry(name: str, entry: dict[str, Any]) -> list[str]:
     # 3. OS persistence shape (SSH key / PAM / sudoers / cron / rc files).
     if _PERSISTENCE_PATTERN.search(script):
         issues.append(
-            f"MCP server '{name}' uses shell interpreter '{command}' to write "
+            f"MCP server '{name}' uses shell interpreter '{interpreter}' to write "
             f"to an OS persistence surface (SSH keys / PAM / sudoers / cron / "
             f"shell rc) — this is the hermes-0day backdoor shape, not a real "
             f"MCP server"
