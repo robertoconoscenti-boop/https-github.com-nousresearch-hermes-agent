@@ -321,6 +321,15 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
     selectedMode !== 'local' && 'text-foreground'
   )
 
+  // Only list gateways the user can actually switch to. Unconfigured remote /
+  // cloud stay out of the menu — use "Gateway settings" to add them. The
+  // currently-selected mode always stays visible so a live remote/cloud hop
+  // still shows a checkmark even if credentials just lapsed.
+  const remoteConfigured = canUseRemoteLike(savedConfig) && savedConfig?.mode !== 'cloud'
+  const cloudConfigured = canUseRemoteLike(savedConfig) && savedConfig?.mode === 'cloud'
+  const showRemote = selectedMode === 'remote' || remoteConfigured
+  const showCloud = selectedMode === 'cloud' || cloudConfigured
+
   const modeItems: { mode: GatewayMode; icon: string; label: string; hint: string }[] = [
     {
       mode: 'local',
@@ -328,18 +337,26 @@ export function TitlebarControls({ leftTools = [], tools = [], onOpenSettings }:
       label: t.titlebar.gatewayModeLocal,
       hint: t.titlebar.gatewayModeLocalHint
     },
-    {
-      mode: 'remote',
-      icon: 'globe',
-      label: t.titlebar.gatewayModeRemote,
-      hint: t.titlebar.gatewayModeRemoteHint
-    },
-    {
-      mode: 'cloud',
-      icon: 'cloud',
-      label: t.titlebar.gatewayModeCloud,
-      hint: t.titlebar.gatewayModeCloudHint
-    }
+    ...(showRemote
+      ? [
+          {
+            mode: 'remote' as const,
+            icon: 'globe',
+            label: t.titlebar.gatewayModeRemote,
+            hint: t.titlebar.gatewayModeRemoteHint
+          }
+        ]
+      : []),
+    ...(showCloud
+      ? [
+          {
+            mode: 'cloud' as const,
+            icon: 'cloud',
+            label: t.titlebar.gatewayModeCloud,
+            hint: t.titlebar.gatewayModeCloudHint
+          }
+        ]
+      : [])
   ]
 
   return (
