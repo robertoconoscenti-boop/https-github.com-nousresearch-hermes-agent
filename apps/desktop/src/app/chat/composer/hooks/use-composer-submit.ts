@@ -5,6 +5,7 @@ import { triggerHaptic } from '@/lib/haptics'
 import { clearComposerAttachments, clearSessionDraft, type ComposerAttachment } from '@/store/composer'
 import { resetBrowseState } from '@/store/composer-input-history'
 import { enqueueQueuedPrompt, type QueuedPromptEntry } from '@/store/composer-queue'
+import type { TurnOrigin } from '@/types/hermes'
 
 import { cloneAttachments, type QueueEditState } from '../composer-utils'
 import { onComposerSubmitRequest } from '../focus'
@@ -35,6 +36,7 @@ interface UseComposerSubmitArgs {
   sessionId: string | null | undefined
   setComposerText: (value: string) => void
   stashAt: (scope: string | null, text?: string, attachments?: ComposerAttachment[]) => void
+  turnOrigin: TurnOrigin | null
 }
 
 /**
@@ -69,7 +71,8 @@ export function useComposerSubmit({
   queuedPrompts,
   sessionId,
   setComposerText,
-  stashAt
+  stashAt,
+  turnOrigin
 }: UseComposerSubmitArgs) {
   // Shared send primitive: fire onSubmit, and if the gateway rejects (accepted
   // === false) or throws, re-load + re-stash the draft so the words survive.
@@ -149,7 +152,11 @@ export function useComposerSubmit({
         clearDraft()
         dispatchSubmit(text)
       } else if (payloadPresent) {
-        queueCurrentDraft()
+        const queued = queueCurrentDraft()
+
+        if (queued && turnOrigin === 'notification') {
+          void Promise.resolve(onCancel({ preserveBusyUntilSettled: true }))
+        }
       } else {
         // Stop button (the only way to reach here while busy with an empty
         // composer — empty Enter is short-circuited in the keydown handler).
