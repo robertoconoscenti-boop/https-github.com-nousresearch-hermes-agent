@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -185,9 +186,10 @@ def _provider_preferences_for_agent(agent) -> Dict[str, Any]:
 
 def _env_float(name: str, default: float) -> float:
     try:
-        return float(os.getenv(name, str(default)))
+        value = float(os.getenv(name, str(default)))
     except (TypeError, ValueError):
         return default
+    return value if math.isfinite(value) else default
 
 
 # ── Cross-turn stale-call circuit breaker (#58962) ─────────────────────
