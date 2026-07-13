@@ -1394,25 +1394,6 @@ import threading as _threading  # noqa: E402
 _picker_prewarm_done = _threading.Event()
 
 
-def _credential_pool_is_usable(provider: str, *, raw_pool_present: bool = False) -> bool:
-    """Return whether *provider* has a credential that can be selected now.
-
-    ``auth.json`` historically allowed opaque token-style pool values that do
-    not deserialize into ``PooledCredential`` entries. Preserve visibility for
-    those legacy values, but when a real pool exists its availability state is
-    authoritative: an all-exhausted/dead pool is not authenticated.
-    """
-    try:
-        from agent.credential_pool import load_pool
-
-        pool = load_pool(provider)
-        if pool.has_credentials():
-            return pool.has_available()
-    except Exception:
-        pass
-    return raw_pool_present
-
-
 def _extra_headers_from_config(entry: Any) -> dict[str, str]:
     if not isinstance(entry, dict):
         return {}
