@@ -57,7 +57,7 @@ interface GatewayEventDeps {
   nativeSubagentSessionsRef: MutableRefObject<Set<string>>
   appendAssistantDelta: (sessionId: string, delta: string) => void
   appendReasoningDelta: (sessionId: string, delta: string, replace?: boolean) => void
-  completeAssistantMessage: (sessionId: string, text: string) => void
+  completeAssistantMessage: (sessionId: string, text: string, disposition?: { suppressFeedback?: boolean }) => void
   failAssistantMessage: (sessionId: string, errorMessage: string) => void
   flushQueuedDeltas: (sessionId?: string) => void
   queryClient: QueryClient
@@ -266,6 +266,12 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           awaitingResponse: true,
           sawAssistantPayload: false,
           interrupted: false,
+          turnOrigin:
+            payload?.turn_origin === 'notification' ||
+            payload?.turn_origin === 'goal' ||
+            payload?.turn_origin === 'user'
+              ? payload.turn_origin
+              : 'user',
           turnStartedAt: Date.now()
         }))
 
@@ -345,10 +351,23 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         flushQueuedDeltas(sessionId)
 
-        playCompletionSound()
+        const completedOrigin =
+          payload?.turn_origin === 'notification' || payload?.turn_origin === 'goal' || payload?.turn_origin === 'user'
+            ? payload.turn_origin
+            : null
+
+        if (completedOrigin) {
+          updateSessionState(sessionId, state => ({ ...state, turnOrigin: completedOrigin }))
+        }
+
+        const suppressFeedback = sessionInterrupted(sessionId) && completedOrigin === 'notification'
+
+        if (!suppressFeedback) {
+          playCompletionSound()
+        }
 
         const finalText = coerceGatewayText(payload?.text) || coerceGatewayText(payload?.rendered)
-        completeAssistantMessage(sessionId, finalText)
+        completeAssistantMessage(sessionId, finalText, { suppressFeedback })
 
         if (isActiveEvent) {
           setTurnStartedAt(null)
@@ -358,12 +377,14 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
           // toolRunning/reasoning AND sets celebrate together) so no stray "run"
           // frame leaks to the sprite — including the popped-out overlay, which
           // mirrors each activity change. The jump runs ~2 loops, then settles.
-          flashPetActivity({ celebrate: true, reasoning: false, toolRunning: false }, 2200)
+          if (!suppressFeedback) {
+            flashPetActivity({ celebrate: true, reasoning: false, toolRunning: false }, 2200)
+          }
 
           // Light up the pet's mail icon if the user wasn't looking when the turn
           // finished — a glanceable "new message" hint on the popped-out overlay.
           // Cleared when they open the app via the mail icon or refocus the window.
-          if (typeof document !== 'undefined' && !document.hasFocus()) {
+          if (!suppressFeedback && typeof document !== 'undefined' && !document.hasFocus()) {
             markPetUnread()
           }
         }

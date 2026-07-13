@@ -1,6 +1,11 @@
 import type * as React from 'react'
 
 import type { ChatMessage } from '@/lib/chat-messages'
+import type { TurnOrigin } from '@/types/hermes'
+
+export interface CancelRunOptions {
+  preserveBusyUntilSettled?: boolean
+}
 
 export interface ContextSuggestion {
   text: string
@@ -158,4 +163,5 @@ export interface ClientSessionState {
    *  focused, and switching sessions doesn't zero a still-running turn's clock.
    *  The global $turnStartedAt mirrors whichever session is currently viewed. */
   turnStartedAt: number | null
+  turnOrigin?: TurnOrigin | null
 }

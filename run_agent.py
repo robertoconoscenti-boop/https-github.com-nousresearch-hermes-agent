@@ -1644,15 +1644,51 @@ class AIAgent:
             tool_call_id=tool_call_id,
         )
 
+    def _message_for_persistence(self, message: Dict[str, Any], index: int) -> Dict[str, Any]:
+        """Copy a message and apply the active turn's persistence-only user override.
+
+        The live message remains API-facing and untouched. For multimodal user
+        content, only text parts are replaced; image/audio parts remain in the
+        persisted copy.
+        """
+        persisted = dict(message)
+        if (
+            index != getattr(self, "_persist_user_message_idx", None)
+            or message.get("role") != "user"
+        ):
+            return persisted
+
+        override = getattr(self, "_persist_user_message_override", None)
+        if override is not None:
+            content = message.get("content")
+            if isinstance(content, list):
+                clean_parts = []
+                replaced_text = False
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        if not replaced_text:
+                            clean_parts.append({**part, "text": override})
+                            replaced_text = True
+                        continue
+                    clean_parts.append(part)
+                if not replaced_text:
+                    clean_parts.insert(0, {"type": "text", "text": override})
+                persisted["content"] = clean_parts
+            else:
+                persisted["content"] = override
+
+        timestamp = getattr(self, "_persist_user_message_timestamp", None)
+        if timestamp is not None:
+            persisted["timestamp"] = timestamp
+
+        return persisted
+
     def _apply_persist_user_message_override(self, messages: List[Dict]) -> None:
         """Rewrite the current-turn user message before persistence/return.
 
-        Some call paths need an API-only user-message variant without letting
-        that synthetic text leak into persisted transcripts or resumed session
-        history. When an override is configured for the active turn, mutate the
-        in-memory messages list in place so both persistence and returned
-        history stay clean.  A paired timestamp override preserves the platform
-        event time as message metadata, rather than embedding it in content.
+        Text-only callers may safely replace the live message after the API
+        request. Multimodal callers must retain their media-bearing live list;
+        their persistence-only copy is handled by ``_message_for_persistence``.
         """
         idx = getattr(self, "_persist_user_message_idx", None)
         override = getattr(self, "_persist_user_message_override", None)
@@ -1660,20 +1696,12 @@ class AIAgent:
         if idx is None or (override is None and timestamp is None):
             return
         if 0 <= idx < len(messages):
-            msg = messages[idx]
-            if isinstance(msg, dict) and msg.get("role") == "user":
-                # Text-only call paths may pass a synthetic API-facing prompt
-                # and a cleaner transcript string separately. Multimodal
-                # turns, however, keep image/audio blocks in the live
-                # messages list that is still used for the API request after
-                # early crash-resilience persistence. Do not replace those
-                # blocks with the text-only persistence override before the
-                # model call is built. The paired timestamp override still
-                # applies — it is metadata, not content.
-                if override is not None and not isinstance(msg.get("content"), list):
-                    msg["content"] = override
+            message = messages[idx]
+            if isinstance(message, dict) and message.get("role") == "user":
+                if override is not None and not isinstance(message.get("content"), list):
+                    message["content"] = override
                 if timestamp is not None:
-                    msg["timestamp"] = timestamp
+                    message["timestamp"] = timestamp
 
     def _persist_session(self, messages: List[Dict], conversation_history: List[Dict] = None):
         """Save session state to both JSON log and SQLite on any exit path.
@@ -1789,9 +1817,6 @@ class AIAgent:
         # live dict is never mutated, so every caller (early persist, mid-loop
         # flush, /resume, /branch) is protected uniformly. Timestamp override is
         # metadata and is likewise applied only to the written row.
-        _ov_idx = getattr(self, "_persist_user_message_idx", None)
-        _ov_content = getattr(self, "_persist_user_message_override", None)
-        _ov_timestamp = getattr(self, "_persist_user_message_timestamp", None)
         try:
             # Retry row creation if the earlier attempt failed transiently.
             if not self._session_db_created:
@@ -1855,18 +1880,10 @@ class AIAgent:
                 if id(msg) in history_ids or id(msg) in seed_ids:
                     msg[_DB_PERSISTED_MARKER] = True
                     continue
-                role = msg.get("role", "unknown")
-                content = msg.get("content")
-                _row_timestamp = msg.get("timestamp")
-                # Apply the persist override to THIS row's written values only
-                # (never to the live dict). Match the original guard: text-only
-                # content is replaced; multimodal (list) content is left intact
-                # so image/audio blocks aren't clobbered by the text override.
-                if _ov_idx == _msg_idx and msg.get("role") == "user":
-                    if _ov_content is not None and not isinstance(content, list):
-                        content = _ov_content
-                    if _ov_timestamp is not None:
-                        _row_timestamp = _ov_timestamp
+                persisted_msg = self._message_for_persistence(msg, _msg_idx)
+                role = persisted_msg.get("role", "unknown")
+                content = persisted_msg.get("content")
+                _row_timestamp = persisted_msg.get("timestamp")
                 # Persist multimodal tool results as their text summary only —
                 # base64 images would bloat the session DB and aren't useful
                 # for cross-session replay.
@@ -2589,11 +2606,12 @@ class AIAgent:
 
         try:
             cleaned = []
-            for msg in messages:
+            for msg_idx, msg in enumerate(messages):
                 # Mirror the SQLite flush: ephemeral recovery scaffolding is
                 # internal retry state, never durable transcript content.
                 if _is_ephemeral_scaffolding(msg):
                     continue
+                msg = self._message_for_persistence(msg, msg_idx)
                 if msg.get("role") == "assistant" and msg.get("content"):
                     msg = dict(msg)
                     msg["content"] = self._clean_session_content(msg["content"])

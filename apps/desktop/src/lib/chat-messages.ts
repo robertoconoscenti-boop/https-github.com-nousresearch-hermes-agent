@@ -4,7 +4,7 @@ import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
 import { mediaDisplayLabel, mediaMarkdownHref } from '@/lib/media'
 import { normalize } from '@/lib/text'
 import { parseTodos } from '@/lib/todos'
-import type { SessionMessage, UsageStats } from '@/types/hermes'
+import type { SessionMessage, TurnOrigin, UsageStats } from '@/types/hermes'
 
 export type ChatMessagePart = Exclude<ThreadMessageLike['content'], string>[number]
 
@@ -82,6 +82,7 @@ export type GatewayEventPayload = {
   label?: string
   index?: number
   aggregator?: string
+  turn_origin?: TurnOrigin | null
 }
 
 export function textPart(text: string): ChatMessagePart {
