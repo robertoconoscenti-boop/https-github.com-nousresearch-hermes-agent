@@ -8723,6 +8723,8 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             self._manual_compress(cmd_original)
         elif canonical == "usage":
             self._show_usage()
+        elif canonical == "token-efficiency":
+            self._show_token_efficiency(cmd_original)
         elif canonical == "credits":
             self._show_credits()
         elif canonical == "billing":
@@ -9726,6 +9728,27 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
             # into stream-retry events, credential rotations, etc.
             # Console quietness is enforced by hermes_logging not
             # installing a console StreamHandler in non-verbose mode.
+
+    def _show_token_efficiency(self, command: str):
+        """Print the local read-only token-efficiency report."""
+        limit = 20
+        parts = command.split()
+        if len(parts) > 1:
+            try:
+                limit = max(1, min(200, int(parts[1])))
+            except ValueError:
+                print("  Usage: /token-efficiency [limit]")
+                return
+        try:
+            from agent.token_telemetry import render_token_efficiency_report
+
+            session_id = getattr(self.agent, "session_id", None) if self.agent else self.session_id
+            report = render_token_efficiency_report(limit=limit, session_id=session_id)
+        except Exception as exc:
+            print(f"  ❌ Token efficiency report failed: {exc}")
+            return
+        for line in report.splitlines():
+            print(f"  {line}" if line else "")
 
     def _print_nous_credits_block(self) -> bool:
         """Print the Nous credits magnitudes + monthly-grant gauge when a Nous account
