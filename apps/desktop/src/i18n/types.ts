@@ -232,6 +232,22 @@ export interface Translations {
     openSettings: string
     openStarmap: string
     openKeybinds: string
+    gatewayModeMenuTitle: string
+    gatewayModeLocal: string
+    gatewayModeLocalHint: string
+    gatewayModeRemote: string
+    gatewayModeRemoteHint: string
+    gatewayModeCloud: string
+    gatewayModeCloudHint: string
+    gatewayModeOpenSettings: string
+    gatewaySwitchLocalMessage: string
+    gatewaySwitchRemoteMessage: string
+    gatewaySwitchCloudMessage: string
+    gatewaySwitchNeedsSetupTitle: string
+    gatewaySwitchNeedsSetupMessage: string
+    gatewaySwitchNeedsCloudTitle: string
+    gatewaySwitchNeedsCloudMessage: string
+    gatewaySwitchFailed: string
   }
 
   keybinds: {
