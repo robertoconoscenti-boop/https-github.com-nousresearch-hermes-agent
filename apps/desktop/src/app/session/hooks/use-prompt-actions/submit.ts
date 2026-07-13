@@ -334,6 +334,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
         rewriteOptimistic(sessionId)
         const text = buildContextText(syncedAttachments)
 
+        const sourceMetadata = {
+          ...(options?.messageId ? { message_id: options.messageId } : {}),
+          ...(options?.submittedAt !== undefined ? { submitted_at: options.submittedAt / 1000 } : {})
+        }
+
         // On sleep/wake the gateway's in-memory session may have been cleared
         // while the desktop app still holds the old session ID. Detect this,
         // resume the stored session to re-register it, and retry once.
@@ -341,7 +346,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
 
         try {
           await withSessionBusyRetry(() =>
-            requestGateway('prompt.submit', { session_id: sessionId, text }, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+            requestGateway(
+              'prompt.submit',
+              { ...sourceMetadata, session_id: sessionId, text },
+              PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
+            )
           )
         } catch (firstErr) {
           if (
@@ -367,7 +376,11 @@ export function useSubmitPrompt(deps: SubmitPromptDeps) {
             if (recoveredId) {
               activeSessionIdRef.current = recoveredId
               await withSessionBusyRetry(() =>
-                requestGateway('prompt.submit', { session_id: recoveredId, text }, PROMPT_SUBMIT_REQUEST_TIMEOUT_MS)
+                requestGateway(
+                  'prompt.submit',
+                  { ...sourceMetadata, session_id: recoveredId, text },
+                  PROMPT_SUBMIT_REQUEST_TIMEOUT_MS
+                )
               )
             } else {
               submitErr = firstErr
