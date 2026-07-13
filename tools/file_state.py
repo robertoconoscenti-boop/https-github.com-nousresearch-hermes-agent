@@ -55,6 +55,11 @@ _MAX_PATHS_PER_AGENT = 4096
 # Global last-writer map cap.  Same policy.
 _MAX_GLOBAL_WRITERS = 4096
 
+# Non-local terminal backends use paths that may not exist on the host.  We
+# still track read/write ordering for sibling-agent warnings, but cannot do
+# host mtime drift checks for those paths.
+_UNKNOWN_MTIME = -1.0
+
 
 class FileStateRegistry:
     """Process-wide coordinator for cross-agent file edits."""
@@ -97,14 +102,17 @@ class FileStateRegistry:
         *,
         partial: bool = False,
         mtime: Optional[float] = None,
+        track_mtime: bool = True,
     ) -> None:
         if _disabled():
             return
-        if mtime is None:
+        if not track_mtime:
+            mtime = _UNKNOWN_MTIME
+        elif mtime is None:
             try:
                 mtime = os.path.getmtime(resolved)
             except OSError:
-                return
+                mtime = _UNKNOWN_MTIME
         now = time.time()
         with self._state_lock:
             agent_reads = self._reads[task_id]
@@ -117,6 +125,7 @@ class FileStateRegistry:
         resolved: str,
         *,
         mtime: Optional[float] = None,
+        track_mtime: bool = True,
     ) -> None:
         """Record a successful write.
 
@@ -126,11 +135,13 @@ class FileStateRegistry:
         """
         if _disabled():
             return
-        if mtime is None:
+        if not track_mtime:
+            mtime = _UNKNOWN_MTIME
+        elif mtime is None:
             try:
                 mtime = os.path.getmtime(resolved)
             except OSError:
-                return
+                mtime = _UNKNOWN_MTIME
         now = time.time()
         with self._state_lock:
             self._last_writer[resolved] = (task_id, now)
@@ -139,7 +150,13 @@ class FileStateRegistry:
             self._reads[task_id][resolved] = (float(mtime), now, False)
             _cap_dict(self._reads[task_id], _MAX_PATHS_PER_AGENT)
 
-    def check_stale(self, task_id: str, resolved: str) -> Optional[str]:
+    def check_stale(
+        self,
+        task_id: str,
+        resolved: str,
+        *,
+        track_mtime: bool = True,
+    ) -> Optional[str]:
         """Return a model-facing warning if this write would be stale.
 
         Three staleness classes, in order of severity:
@@ -161,12 +178,6 @@ class FileStateRegistry:
         # first touch by this agent.  Let existing _check_sensitive_path
         # and file-exists logic handle it; nothing to warn about here.
         if stamp is None and last_writer is None:
-            return None
-
-        try:
-            current_mtime = os.path.getmtime(resolved)
-        except OSError:
-            # File doesn't exist — write will create it; not stale.
             return None
 
         # Case 1: sibling subagent modified after our last read.
@@ -192,12 +203,17 @@ class FileStateRegistry:
         # Case 2: external / unknown modification (mtime drifted).
         if stamp is not None:
             read_mtime, _read_ts, partial = stamp
-            if current_mtime != read_mtime:
-                return (
-                    f"{resolved} was modified since you last read it "
-                    "on disk (external edit or unrecorded writer). "
-                    "Re-read the file before writing."
-                )
+            if track_mtime and read_mtime != _UNKNOWN_MTIME:
+                try:
+                    current_mtime = os.path.getmtime(resolved)
+                except OSError:
+                    current_mtime = None
+                if current_mtime is not None and current_mtime != read_mtime:
+                    return (
+                        f"{resolved} was modified since you last read it "
+                        "on disk (external edit or unrecorded writer). "
+                        "Re-read the file before writing."
+                    )
             if partial:
                 return (
                     f"{resolved} was last read with offset/limit pagination "
@@ -292,16 +308,45 @@ def _cap_dict(d: dict, limit: int) -> None:
 
 
 # ── Convenience wrappers (short names used at call sites) ────────────
-def record_read(task_id: str, resolved_or_path: str | Path, *, partial: bool = False) -> None:
-    _registry.record_read(task_id, str(resolved_or_path), partial=partial)
+def record_read(
+    task_id: str,
+    resolved_or_path: str | Path,
+    *,
+    partial: bool = False,
+    track_mtime: bool = True,
+) -> None:
+    _registry.record_read(
+        task_id,
+        str(resolved_or_path),
+        partial=partial,
+        track_mtime=track_mtime,
+    )
 
 
-def note_write(task_id: str, resolved_or_path: str | Path) -> None:
-    _registry.note_write(task_id, str(resolved_or_path))
+def note_write(
+    task_id: str,
+    resolved_or_path: str | Path,
+    *,
+    track_mtime: bool = True,
+) -> None:
+    _registry.note_write(
+        task_id,
+        str(resolved_or_path),
+        track_mtime=track_mtime,
+    )
 
 
-def check_stale(task_id: str, resolved_or_path: str | Path) -> Optional[str]:
-    return _registry.check_stale(task_id, str(resolved_or_path))
+def check_stale(
+    task_id: str,
+    resolved_or_path: str | Path,
+    *,
+    track_mtime: bool = True,
+) -> Optional[str]:
+    return _registry.check_stale(
+        task_id,
+        str(resolved_or_path),
+        track_mtime=track_mtime,
+    )
 
 
 def lock_path(resolved_or_path: str | Path):
