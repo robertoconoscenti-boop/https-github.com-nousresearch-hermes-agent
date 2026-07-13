@@ -20,6 +20,7 @@ Pricing shown in UI strings is as-of the initial commit; we accept drift and
 update when it's noticed.
 """
 
+import base64
 import json
 import logging
 import os
@@ -1510,6 +1511,38 @@ def _maybe_route_managed_krea(
     return json.dumps(result)
 
 
+_MAX_MATERIALIZED_IMAGE_BYTES = 25 * 1024 * 1024
+
+
+def _resolve_generation_sources(
+    image_url: Optional[str], reference_image_urls: Optional[list], *, task_id: Optional[str], preserve_urls: bool = False
+) -> tuple[Optional[str], Optional[list[str]]]:
+    """Materialize only source kinds the active provider cannot accept directly."""
+    from model_tools import _run_async
+    from tools.image_source import ResolveContext, resolve_image_source
+
+    total_bytes = 0
+
+    def resolve(source: str) -> str:
+        nonlocal total_bytes
+        source = source.strip()
+        if preserve_urls and source.startswith(("http://", "https://")):
+            return source
+        image = _run_async(resolve_image_source(
+            source, ResolveContext(task_id=task_id), max_bytes=_MAX_MATERIALIZED_IMAGE_BYTES - total_bytes,
+        ))
+        total_bytes += len(image.data)
+        if total_bytes > _MAX_MATERIALIZED_IMAGE_BYTES:
+            raise ValueError("image inputs exceed the 25MB materialization limit")
+        return f"data:{image.mime};base64,{base64.b64encode(image.data).decode('ascii')}"
+
+    primary = resolve(image_url) if isinstance(image_url, str) and image_url.strip() else None
+    from agent.image_gen_provider import normalize_reference_images
+
+    refs = normalize_reference_images(reference_image_urls)
+    return primary, [resolve(ref) for ref in refs] if refs else None
+
+
 def _handle_image_generate(args, **kw):
     prompt = args.get("prompt", "")
     if not prompt:
@@ -1518,6 +1551,68 @@ def _handle_image_generate(args, **kw):
     image_url = args.get("image_url")
     reference_image_urls = args.get("reference_image_urls")
     task_id = kw.get("task_id")
+
+    from agent.image_gen_provider import normalize_reference_images
+    from tools.image_source import classify_image_source
+
+    reference_image_urls = normalize_reference_images(reference_image_urls)
+    image_url = image_url.strip() if isinstance(image_url, str) and image_url.strip() else None
+    sources = ([image_url] if image_url else []) + (reference_image_urls or [])
+    if sources:
+        caps = _active_image_capabilities()
+        if caps.get("error_type") == "provider_not_registered":
+            return json.dumps({
+                "success": False, "image": None,
+                "error": "The configured image provider is not registered.",
+                "error_type": "provider_not_registered",
+            })
+        if "image" not in (caps.get("modalities") or []):
+            return json.dumps({
+                "success": False, "image": None,
+                "error": "The active image provider does not support image inputs.",
+                "error_type": "modality_unsupported",
+            })
+        max_refs = int(caps.get("max_reference_images") or 0)
+        max_sources = int(caps.get("max_source_images") or 0)
+        if len(reference_image_urls or []) > max_refs or (max_sources and len(sources) > max_sources):
+            return json.dumps({
+                "success": False, "image": None,
+                "error": f"The active image provider supports at most {max_refs} reference images.",
+                "error_type": "too_many_references",
+            })
+        try:
+            data_bytes = sum(
+                (len(source.partition(",")[2]) * 3) // 4
+                for source in sources
+                if source.startswith("data:")
+            )
+            if data_bytes > _MAX_MATERIALIZED_IMAGE_BYTES:
+                raise ValueError("data image inputs exceed the materialization limit")
+            for source in sources:
+                classify_image_source(
+                    source, max_data_bytes=_MAX_MATERIALIZED_IMAGE_BYTES, validate_data=False,
+                )
+        except Exception:
+            return json.dumps({
+                "success": False, "image": None,
+                "error": "Invalid image reference.",
+                "error_type": "invalid_image_reference",
+            })
+    else:
+        caps = {}
+
+    try:
+        image_url, reference_image_urls = _resolve_generation_sources(
+            image_url, reference_image_urls, task_id=task_id,
+            preserve_urls=bool(caps.get("url_input")),
+        )
+    except Exception:  # Resolver errors are user input errors, never provider errors.
+        return json.dumps({
+            "success": False,
+            "image": None,
+            "error": "Invalid image reference.",
+            "error_type": "invalid_image_reference",
+        })
 
     # Route to a plugin-registered provider if one is active (and it's
     # not the in-tree FAL path). When ``image_gen.provider == "krea"`` this
@@ -1599,7 +1694,12 @@ def _active_image_capabilities() -> Dict[str, Any]:
                     info["modalities"] = list(caps["modalities"])
                 if caps.get("max_reference_images"):
                     info["max_reference_images"] = int(caps["max_reference_images"])
+                if caps.get("max_source_images"):
+                    info["max_source_images"] = int(caps["max_source_images"])
+                if caps.get("url_input"):
+                    info["url_input"] = True
                 return info
+            return {"modalities": ["text"], "max_reference_images": 0, "error_type": "provider_not_registered"}
         except Exception:  # noqa: BLE001
             pass
 
@@ -1611,6 +1711,8 @@ def _active_image_capabilities() -> Dict[str, Any]:
         if meta.get("edit_endpoint"):
             info["modalities"] = ["text", "image"]
             info["max_reference_images"] = int(meta.get("max_reference_images") or 1)
+            info["max_source_images"] = int(meta.get("max_reference_images") or 1)
+            info["url_input"] = True
         else:
             info["modalities"] = ["text"]
             info["max_reference_images"] = 0
