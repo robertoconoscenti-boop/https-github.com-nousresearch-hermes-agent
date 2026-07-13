@@ -319,3 +319,36 @@ class TestGetProjectFilesWindowsCrossMount:
         ]
         assert skipped, "expected a debug log entry when a cross-mount path is skipped"
         assert cross_drive_path in skipped[0].getMessage()
+
+
+class TestExplicitAtPathCrossMount:
+    """Regression tests for cross-mount handling in the explicit
+    ``@file:``/``@folder:`` completion branch (commands.py ~L1623).
+
+    A user browsing an absolute path on another Windows drive must not crash
+    the prompt_toolkit event loop when ``os.path.relpath`` raises ``ValueError``.
+    """
+
+    def test_cross_drive_explicit_file_path_is_skipped(self, monkeypatch, tmp_path):
+        # Create a real entry so listdir/isdir behave, but force relpath to
+        # raise for it, emulating a cross-drive absolute path on Windows.
+        entry_name = "cross.txt"
+        (tmp_path / entry_name).write_text("x")
+        search_dir = str(tmp_path)
+
+        original_relpath = os.path.relpath
+
+        def patched_relpath(path, start=None):
+            if os.path.basename(str(path)) == entry_name:
+                raise ValueError("path is on mount 'X:', start on mount 'Y:'")
+            return original_relpath(path, start) if start is not None else original_relpath(path)
+
+        monkeypatch.setattr(os.path, "relpath", patched_relpath)
+
+        completer = SlashCommandCompleter()
+        word = f"@file:{search_dir}/"
+
+        # Must not raise, and the un-relative-able entry must be omitted.
+        completions = list(completer._context_completions(word))
+        names = _display_names(completions)
+        assert entry_name not in names
