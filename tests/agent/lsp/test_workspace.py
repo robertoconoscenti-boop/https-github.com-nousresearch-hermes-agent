@@ -133,7 +133,16 @@ def test_resolve_workspace_falls_back_to_file_location(tmp_path: Path, monkeypat
     assert gated is True
 
 
-def test_normalize_path_expands_tilde(monkeypatch):
-    monkeypatch.setenv("HOME", "/home/user")
+def test_normalize_path_expands_tilde(monkeypatch, tmp_path):
+    # os.path.expanduser reads $HOME on POSIX but %USERPROFILE% (then
+    # HOMEDRIVE+HOMEPATH) on Windows. Pin USERPROFILE and clear the
+    # HOMEDRIVE/HOMEPATH fallbacks so ~ resolves to the test's tmp dir on
+    # every platform instead of leaking the real user profile. See #49118.
+    home = tmp_path / "fakehome"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.delenv("HOMEDRIVE", raising=False)
+    monkeypatch.delenv("HOMEPATH", raising=False)
     p = normalize_path("~/x.py")
-    assert p == os.path.abspath("/home/user/x.py")
+    assert p == os.path.join(str(home), "x.py")
