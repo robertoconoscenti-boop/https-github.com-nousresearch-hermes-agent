@@ -42,6 +42,7 @@ sys.modules.setdefault("telegram.ext", types.ModuleType("telegram.ext"))
 from gateway.platforms.base import (  # noqa: E402
     MessageEvent,
     MessageType,
+    Platform,
     SessionSource,
     build_session_key,
 )
@@ -124,6 +125,31 @@ async def test_internal_event_does_not_interrupt_busy_session() -> None:
     # The active turn must survive.
     parent.interrupt.assert_not_called()
     # No "⚡ Interrupting current task" (or any) ack for a synthetic event.
+    adapter._send_with_retry.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_whatsapp_busy_message_never_gets_a_gateway_status_ack() -> None:
+    """A human WhatsApp chat must not receive internal busy-task chatter."""
+    runner = _make_runner()
+    runner._busy_input_mode = "interrupt"
+    adapter = _make_adapter()
+    source = SessionSource(
+        platform=Platform.WHATSAPP,
+        chat_id="family-chat",
+        chat_type="dm",
+        user_id="family-user",
+    )
+    event = MessageEvent(text="[image received]", source=source, message_id="photo-1")
+    sk = build_session_key(source)
+    parent = _make_running_parent()
+    runner._running_agents[sk] = parent
+    runner.adapters[source.platform] = adapter
+
+    handled = await runner._handle_active_session_busy_message(event, sk)
+
+    assert handled is False
+    parent.interrupt.assert_not_called()
     adapter._send_with_retry.assert_not_called()
 
 

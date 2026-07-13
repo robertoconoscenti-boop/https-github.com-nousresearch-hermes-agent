@@ -75,6 +75,7 @@ _PHONE_RE = re.compile(r"\+?\d{7,15}")
 _EMAIL_RE = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
 
 _GUID_CACHE_SIZE = 500  # LRU cap for resolved chat-GUID lookups
+_OUTBOUND_ID_CACHE_SIZE = 500
 
 
 def _redact(text: str) -> str:
@@ -145,6 +146,10 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         if _require_mention is None:
             _require_mention = os.getenv("BLUEBUBBLES_REQUIRE_MENTION")
         self.require_mention = str(_require_mention).strip().lower() in {"true", "1", "yes", "on"}
+        _forward_owner = extra.get("forward_owner_messages")
+        if _forward_owner is None:
+            _forward_owner = os.getenv("BLUEBUBBLES_FORWARD_OWNER_MESSAGES", "")
+        self.forward_owner_messages = str(_forward_owner).strip().lower() in {"true", "1", "yes", "on"}
         self._mention_patterns = self._compile_mention_patterns(
             extra["mention_patterns"]
             if "mention_patterns" in extra
@@ -155,6 +160,22 @@ class BlueBubblesAdapter(BasePlatformAdapter):
         self._private_api_enabled: Optional[bool] = None
         self._helper_connected: bool = False
         self._guid_cache: OrderedDict[str, str] = OrderedDict()
+        self._outbound_message_ids: OrderedDict[str, None] = OrderedDict()
+
+    def _remember_outbound_message_id(self, message_id: str | None) -> None:
+        """Suppress webhook echoes for messages Hermes itself sent."""
+        if not message_id:
+            return
+        self._outbound_message_ids[str(message_id)] = None
+        self._outbound_message_ids.move_to_end(str(message_id))
+        while len(self._outbound_message_ids) > _OUTBOUND_ID_CACHE_SIZE:
+            self._outbound_message_ids.popitem(last=False)
+
+    def _is_own_outbound_message(self, message_id: str | None) -> bool:
+        if not message_id or str(message_id) not in self._outbound_message_ids:
+            return False
+        self._outbound_message_ids.move_to_end(str(message_id))
+        return True
 
     # ------------------------------------------------------------------
     # API helpers
@@ -555,6 +576,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
                 last = SendResult(
                     success=True, message_id=str(msg_id), raw_response=res
                 )
+                self._remember_outbound_message_id(str(msg_id))
             except Exception as exc:
                 return SendResult(success=False, error=str(exc))
         return last
@@ -913,8 +935,12 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             or record.get("fromMe")
             or record.get("is_from_me")
         )
+        message_id = self._value(
+            record.get("guid"), record.get("messageGuid"), record.get("id")
+        )
         if is_from_me:
-            return web.Response(text="ok")
+            if self._is_own_outbound_message(message_id) or not self.forward_owner_messages:
+                return web.Response(text="ok")
 
         # Skip tapback reactions delivered as messages
         assoc_type = record.get("associatedMessageType")
@@ -1026,9 +1052,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             source=source,
             raw_message=payload,
             message_id=self._value(
-                record.get("guid"),
-                record.get("messageGuid"),
-                record.get("id"),
+                message_id,
             ),
             reply_to_message_id=self._value(
                 record.get("threadOriginatorGuid"),
@@ -1036,6 +1060,7 @@ class BlueBubblesAdapter(BasePlatformAdapter):
             ),
             media_urls=media_urls,
             media_types=media_types,
+            metadata={"bluebubbles_from_owner": is_from_me} if is_from_me else {},
         )
         task = asyncio.create_task(self.handle_message(event))
         self._background_tasks.add(task)

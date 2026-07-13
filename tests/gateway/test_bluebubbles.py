@@ -264,6 +264,38 @@ class TestBlueBubblesMentionGating:
 
 
 class TestBlueBubblesWebhookParsing:
+    @pytest.mark.asyncio
+    async def test_owner_message_can_be_forwarded_without_replaying_hermes_echo(self, monkeypatch):
+        adapter = _make_adapter(monkeypatch, forward_owner_messages=True, send_read_receipts=False)
+        handled = []
+
+        async def fake_handle_message(event):
+            handled.append(event)
+
+        monkeypatch.setattr(adapter, "handle_message", fake_handle_message)
+        payload = {
+            "type": "new-message",
+            "data": {
+                "guid": "john-message-1",
+                "text": "I'll take this one",
+                "handle": {"address": "+15555550100"},
+                "isFromMe": True,
+                "chatGuid": "iMessage;-;+15555550100",
+            },
+        }
+        response = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        await asyncio.sleep(0)
+
+        assert response.status == 200
+        assert len(handled) == 1
+        assert handled[0].metadata["bluebubbles_from_owner"] is True
+
+        adapter._remember_outbound_message_id("john-message-1")
+        response = await adapter._handle_webhook(_FakeBlueBubblesRequest(payload))
+        await asyncio.sleep(0)
+        assert response.status == 200
+        assert len(handled) == 1
+
     def test_webhook_prefers_chat_guid_over_message_guid(self, monkeypatch):
         adapter = _make_adapter(monkeypatch)
         payload = {

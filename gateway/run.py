@@ -5396,6 +5396,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         if not adapter:
             return False  # let default path handle it
 
+        # WhatsApp is a human conversation surface, not an operator console.
+        # A queued or interrupted turn must never produce gateway status text
+        # such as "Interrupting current task" in a contact's chat.  Let the
+        # normal queue path retain the actual message; the eventual response
+        # remains governed by the family/normal WhatsApp policy.
+        if event.source.platform == Platform.WHATSAPP:
+            logger.info(
+                "Suppressing busy-session acknowledgement for WhatsApp chat=%s",
+                event.source.chat_id or "unknown",
+            )
+            return False
+
         # --- Internal synthetic events must never interrupt/steer ---
         # Async-delegation completions (delegate_task(background=true)) and
         # background-process completions (terminal notify_on_complete) re-enter
@@ -6611,6 +6623,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                 continue
 
             source = entry.origin
+            # WhatsApp is a human conversation surface: never synthesize an
+            # unsolicited resume turn there. A restart must not leak gateway
+            # state (for example, "Session restored successfully") into a
+            # person's chat. Keep the session resume-pending so the next real
+            # inbound message can continue it with the user's actual request.
+            if source.platform == Platform.WHATSAPP:
+                logger.info(
+                    "Skipping WhatsApp auto-resume for %s: system resume turns are suppressed",
+                    entry.session_key,
+                )
+                continue
             adapter = self._adapter_for_source(source)
             if adapter is None:
                 logger.debug(
@@ -8893,6 +8916,17 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # Internal events (e.g. background-process completion notifications)
         # are system-generated and must skip user authorization.
         is_internal = bool(getattr(event, "internal", False))
+
+        # WhatsApp is a human conversation surface. Never let a synthetic
+        # gateway event become visible there: session recovery, lifecycle, and
+        # background-process text belongs in logs or the operator's own
+        # channels, not in a family or friend chat.
+        if is_internal and source.platform == Platform.WHATSAPP:
+            logger.info(
+                "Suppressing internal WhatsApp event for chat=%s",
+                source.chat_id or "unknown",
+            )
+            return None
 
         # scale-to-zero (Phase 0, 0.B/F13): stamp the gateway-scoped last-inbound
         # clock for real (user-originated) inbound only. Internal/system events
