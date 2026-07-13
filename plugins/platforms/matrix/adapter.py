@@ -90,6 +90,14 @@ except ImportError:
         REACTION = "m.reaction"
         ROOM_ENCRYPTED = "m.room.encrypted"
         ROOM_NAME = "m.room.name"
+        ROOM_TOPIC = "m.room.topic"
+        ROOM_CANONICAL_ALIAS = "m.room.canonical_alias"
+        ROOM_MEMBER = "m.room.member"
+        ROOM_TOMBSTONE = "m.room.tombstone"
+        ROOM_ENCRYPTION = "m.room.encryption"
+        ROOM_JOIN_RULES = "m.room.join_rules"
+        ROOM_HISTORY_VISIBILITY = "m.room.history_visibility"
+        DIRECT = "m.direct"
 
     EventType = _EventTypeStub  # type: ignore[misc,assignment]
 
@@ -838,6 +846,10 @@ class MatrixAdapter(BasePlatformAdapter):
         except ValueError:
             self._room_identity_ttl_seconds = 60.0
         self._room_identity_cache_max = 256
+        # Pending room-state-change notes, keyed by room id then change kind
+        # (so repeated changes of the same kind coalesce to the latest). Drained
+        # into the next message's channel_context.
+        self._pending_room_notes: Dict[str, Dict[str, str]] = {}
         # Set of room IDs we've joined
         self._joined_rooms: Set[str] = set()
         # Event deduplication (bounded deque keeps newest entries)
@@ -1474,6 +1486,28 @@ class MatrixAdapter(BasePlatformAdapter):
             self._on_invite,
             wait_sync=True,
         )
+
+        # Room-state changes keep the cached room identity fresh, and the ones
+        # worth telling the agent about leave a note for the next turn.
+        for _state_type_name in (
+            "ROOM_TOPIC", "ROOM_NAME", "ROOM_CANONICAL_ALIAS", "ROOM_MEMBER",
+            "ROOM_TOMBSTONE", "ROOM_ENCRYPTION", "ROOM_JOIN_RULES",
+            "ROOM_HISTORY_VISIBILITY",
+        ):
+            _state_type = getattr(EventType, _state_type_name, None)
+            if _state_type is not None:
+                client.add_event_handler(
+                    _state_type,
+                    self._on_room_state,
+                    wait_sync=True,
+                )
+        _direct_type = getattr(EventType, "DIRECT", None)
+        if _direct_type is not None:
+            client.add_event_handler(
+                _direct_type,
+                self._on_direct_account_data,
+                wait_sync=True,
+            )
 
         # Initial sync to catch up, then start background sync.
         self._startup_ts = time.time()
@@ -2771,6 +2805,7 @@ class MatrixAdapter(BasePlatformAdapter):
             raw_message=source_content,
             message_id=event_id,
             reply_to_message_id=reply_to,
+            channel_context=self._take_pending_room_notes(room_id),
         )
 
         if msg_type == MessageType.TEXT and self._text_batch_delay_seconds > 0:
@@ -2978,6 +3013,7 @@ class MatrixAdapter(BasePlatformAdapter):
             message_id=event_id,
             media_urls=media_urls,
             media_types=media_types,
+            channel_context=self._take_pending_room_notes(room_id),
         )
 
         await self.handle_message(msg_event)
@@ -3465,6 +3501,12 @@ class MatrixAdapter(BasePlatformAdapter):
             if event.media_urls:
                 existing.media_urls.extend(event.media_urls)
                 existing.media_types.extend(event.media_types)
+            if event.channel_context:
+                existing.channel_context = (
+                    f"{existing.channel_context}\n{event.channel_context}"
+                    if existing.channel_context
+                    else event.channel_context
+                )
 
         prior_task = self._pending_text_batch_tasks.get(key)
         if prior_task and not prior_task.done():
@@ -3794,6 +3836,78 @@ class MatrixAdapter(BasePlatformAdapter):
         value = self._state_event_value(event, "name")
         return value.strip() if value and value.strip() else None
 
+    @staticmethod
+    def _matrix_localpart(user_id: str) -> str:
+        """Return the localpart of a Matrix user id (``@alice:server`` -> ``alice``)."""
+        if user_id.startswith("@") and ":" in user_id:
+            return user_id[1:].split(":")[0]
+        return user_id
+
+    @staticmethod
+    def _format_member_names(names: list[str]) -> str:
+        """Render member names the way Matrix clients title an unnamed room."""
+        if not names:
+            return ""
+        if len(names) == 1:
+            return names[0]
+        if len(names) <= 3:
+            return f"{', '.join(names[:-1])} and {names[-1]}"
+        shown = ", ".join(names[:3])
+        remaining = len(names) - 3
+        noun = "other" if remaining == 1 else "others"
+        return f"{shown} and {remaining} {noun}"
+
+    async def _get_member_profiles(self, room_id: str) -> Optional[Dict[Any, Any]]:
+        # Tier 1: state_store (fast, cache-backed).
+        state_store = (
+            getattr(self._client, "state_store", None) if self._client else None
+        )
+        if state_store and hasattr(state_store, "get_member_profiles"):
+            try:
+                profiles = await state_store.get_member_profiles(RoomID(room_id))
+                if profiles:
+                    return dict(profiles)
+            except Exception:
+                pass
+
+        # Tier 2: API fallback (direct server query) when the cache is empty.
+        client = getattr(self, "_client", None)
+        if client is not None and hasattr(client, "get_joined_members"):
+            try:
+                profiles = await client.get_joined_members(RoomID(room_id))
+                if profiles:
+                    return dict(profiles)
+            except Exception:
+                pass
+
+        return None
+
+    async def _compute_room_display_name(self, room_id: str) -> Optional[str]:
+        """Derive a room name from its members, excluding the bot itself.
+
+        Most one-to-one and small rooms carry no ``m.room.name`` state event;
+        clients title them after the other occupants. Without this the agent
+        only ever sees the opaque room id for such rooms.
+        """
+        profiles = await self._get_member_profiles(room_id)
+        if not profiles:
+            return None
+
+        own = (self._user_id or "").strip().lower()
+        names = []
+        for user_id, member in profiles.items():
+            if str(user_id).strip().lower() == own:
+                continue
+            display = getattr(member, "displayname", None)
+            names.append(display.strip() if display and display.strip()
+                         else self._matrix_localpart(str(user_id)))
+
+        if not names:
+            return None
+
+        names.sort()
+        return self._format_member_names(names)
+
     async def _get_room_canonical_alias(self, room_id: str) -> Optional[str]:
         if not self._client or not hasattr(self._client, "get_state_event"):
             return None
@@ -3846,10 +3960,12 @@ class MatrixAdapter(BasePlatformAdapter):
         *,
         force_refresh: bool = False,
     ) -> MatrixRoomIdentity:
-        """Resolve Matrix room identity without member-count DM heuristics.
+        """Resolve Matrix room identity.
 
-        Matrix ``m.direct`` account data is the authoritative DM signal, but
-        explicitly named rooms win over stale/conflicting DM account data.
+        ``m.direct`` account data is the authoritative DM signal, matching how
+        matrix-js-sdk and Element classify (their ``DMRoomMap`` is built from
+        ``m.direct``). An explicit room name does not demote a DM, and member
+        count does not promote a non-DM room.
         """
         cached = self._room_identities.get(room_id)
         cached_at = self._room_identity_cached_at.get(room_id, 0.0)
@@ -3866,24 +3982,27 @@ class MatrixAdapter(BasePlatformAdapter):
         member_count = await self._get_room_member_count(room_id)
         has_explicit_name = bool(room_name)
         is_direct = bool(self._dm_rooms.get(room_id, False))
-        # member_count is the primary DM signal: <=2 members means this is
-        # necessarily a 1:1 conversation (or self-DM), regardless of m.direct
-        # or room name. Most Matrix clients auto-name DM rooms (e.g.
-        # "Alice & Bot"), so the old `not has_explicit_name` check
-        # misclassified virtually all client-created DMs as rooms. Falls back
-        # to the m.direct + name heuristic when the count is unavailable (e.g.
-        # state_store and API query both fail). A room that grew to 3+ members
-        # but is still in stale m.direct is correctly classified as a room.
-        is_likely_dm = (member_count is not None and member_count <= 2) or (
-            is_direct and not has_explicit_name
-        )
-        conflict = bool(
-            is_direct
-            and has_explicit_name
-            and (member_count is None or member_count > 2)
-        )
-        chat_type = "dm" if is_likely_dm else "room"
-        display_name = room_name or canonical_alias or room_id
+        # m.direct is the authoritative DM signal, matching matrix-js-sdk and
+        # Element: Element's DMRoomMap is built from m.direct account data, with
+        # the invite `is_direct` flag as the only fallback (both fold into
+        # `_dm_rooms`). Member count never promotes a room to a DM — a joined
+        # room with <=2 members is not a DM unless m.direct says so — and an
+        # explicit room name never demotes one, since clients routinely
+        # auto-name DMs (e.g. "Alice & Bot").
+        chat_type = "dm" if is_direct else "room"
+        # A room still in m.direct but grown past two members is most likely a
+        # group left behind by a stale m.direct entry; surface that for
+        # diagnostics without overriding the m.direct classification.
+        conflict = bool(is_direct and member_count is not None and member_count > 2)
+
+        # An unnamed room (no m.room.name, no alias) still has a human-readable
+        # name derived from its members — resolve it so the agent isn't left
+        # with the opaque room id.
+        computed_name = None
+        if not room_name and not canonical_alias:
+            computed_name = await self._compute_room_display_name(room_id)
+
+        display_name = room_name or canonical_alias or computed_name or room_id
 
         identity = MatrixRoomIdentity(
             room_id=room_id,
@@ -3973,6 +4092,127 @@ class MatrixAdapter(BasePlatformAdapter):
         self._dm_rooms[room_id] = True
         self._room_identities.pop(room_id, None)
         self._room_identity_cached_at.pop(room_id, None)
+
+    # ------------------------------------------------------------------
+    # Room state-change handling
+    # ------------------------------------------------------------------
+
+    async def _on_room_state(self, event: Any) -> None:
+        """Keep room identity fresh on state changes, noting the salient ones.
+
+        Every handled state change invalidates the cached identity so the next
+        turn re-resolves name/topic/members. Changes worth telling the agent
+        about (topic, name, replacement, privacy posture) additionally leave a
+        coalesced note for the next message; membership and alias changes are
+        silent (the refreshed identity already reflects them).
+        """
+        room_id = str(getattr(event, "room_id", ""))
+        if not room_id:
+            return
+
+        self._room_identities.pop(room_id, None)
+        self._room_identity_cached_at.pop(room_id, None)
+
+        # Stripped invite_state events carry no timestamp, so the replay guard
+        # below can't catch them; a room we haven't joined has no turn to
+        # deliver a note to anyway.
+        if room_id not in self._joined_rooms:
+            return
+
+        # Don't narrate our own changes, and don't replay historical state from
+        # the initial sync as if it just happened.
+        if self._is_self_sender(str(getattr(event, "sender", ""))):
+            return
+        event_ts = _matrix_event_timestamp_seconds(event)
+        if event_ts and event_ts < self._startup_ts - _STARTUP_GRACE_SECONDS:
+            return
+
+        change = self._room_state_change_note(event)
+        if change:
+            kind, text = change
+            self._stash_room_note(room_id, kind, text)
+
+    async def _on_direct_account_data(self, event: Any) -> None:
+        """Re-read m.direct so DM-vs-room classification stays current."""
+        await self._refresh_dm_cache()
+
+    def _room_state_change_note(self, event: Any) -> Optional[tuple[str, str]]:
+        """Return a ``(kind, text)`` note for a surfaced state change, else None.
+
+        Membership and canonical-alias changes return None — they're passive.
+        """
+        etype = str(getattr(event, "type", ""))
+        content = self._event_content_dict(event)
+
+        if etype == "m.room.topic":
+            topic = str(content.get("topic") or "").strip()
+            return (
+                "topic",
+                f'The room topic changed to: "{topic}"' if topic
+                else "The room topic was cleared.",
+            )
+        if etype == "m.room.name":
+            name = str(content.get("name") or "").strip()
+            return (
+                "name",
+                f'The room was renamed to: "{name}"' if name
+                else "The room name was cleared.",
+            )
+        if etype == "m.room.tombstone":
+            return (
+                "tombstone",
+                "This room has been replaced; the conversation has moved to a "
+                "successor room.",
+            )
+        if etype == "m.room.encryption":
+            return ("encryption", "This room is now end-to-end encrypted.")
+        if etype == "m.room.join_rules":
+            rule = str(content.get("join_rule") or "").strip()
+            if not rule:
+                return None
+            return ("join_rules", f"The room join rule changed to: {rule}.")
+        if etype == "m.room.history_visibility":
+            vis = str(content.get("history_visibility") or "").strip()
+            if not vis:
+                return None
+            return (
+                "history_visibility",
+                f"The room history visibility changed to: {vis}.",
+            )
+        return None
+
+    @staticmethod
+    def _event_content_dict(event: Any) -> dict:
+        """Best-effort content dict from a state event (typed or raw)."""
+        content = getattr(event, "content", None)
+        if content is None and isinstance(event, dict):
+            content = event.get("content")
+        if isinstance(content, dict):
+            return content
+        if hasattr(content, "serialize"):
+            try:
+                serialized = content.serialize()
+            except Exception:
+                serialized = None
+            if isinstance(serialized, dict):
+                return serialized
+        return {}
+
+    def _stash_room_note(self, room_id: str, kind: str, text: str) -> None:
+        notes = self._pending_room_notes.setdefault(room_id, {})
+        notes[kind] = text
+        while len(self._pending_room_notes) > self._room_identity_cache_max:
+            oldest = next(iter(self._pending_room_notes))
+            if oldest == room_id:
+                break
+            self._pending_room_notes.pop(oldest, None)
+
+    def _take_pending_room_notes(self, room_id: str) -> Optional[str]:
+        """Drain and render the pending state-change notes for a room."""
+        notes = self._pending_room_notes.pop(room_id, None)
+        if not notes:
+            return None
+        return "\n".join(f"[{text}]" for text in notes.values())
 
     # ------------------------------------------------------------------
     # Mention detection helpers
