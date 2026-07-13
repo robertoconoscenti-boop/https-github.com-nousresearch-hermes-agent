@@ -493,102 +493,105 @@ export function usePromptActions({
     [copy.sttDisabled, sttEnabled]
   )
 
-  const cancelRun = useCallback(async (options?: CancelRunOptions) => {
-    const sessionId = activeSessionId || activeSessionIdRef.current
+  const cancelRun = useCallback(
+    async (options?: CancelRunOptions) => {
+      const sessionId = activeSessionId || activeSessionIdRef.current
 
-    const releaseBusy = () => {
-      setMutableRef(busyRef, false)
-      setBusy(false)
+      const releaseBusy = () => {
+        setMutableRef(busyRef, false)
+        setBusy(false)
 
-      if (sessionId) {
-        updateSessionState(sessionId, state => (state.busy ? { ...state, busy: false } : state))
-      }
-    }
-
-    setAwaitingResponse(false)
-
-    const finalizeMessages = (messages: ChatMessage[], streamId?: string | null) =>
-      messages
-        .filter(message => !((message.pending || message.id === streamId) && !chatMessageText(message).trim()))
-        .map(message => (message.pending || message.id === streamId ? { ...message, pending: false } : message))
-
-    if (!sessionId) {
-      releaseBusy()
-      setMessages(finalizeMessages($messages.get()))
-
-      return
-    }
-
-    updateSessionState(sessionId, state => {
-      const streamId = state.streamId
-      const messages = finalizeMessages(state.messages, streamId)
-
-      return {
-        ...state,
-        messages,
-        busy: options?.preserveBusyUntilSettled ? state.busy : false,
-        awaitingResponse: false,
-        streamId: null,
-        pendingBranchGroup: null,
-        needsInput: false,
-        interrupted: true
-      }
-    })
-
-    clearSessionTodos(sessionId)
-    clearSessionSubagents(sessionId)
-    resetSessionBackground(sessionId)
-    // Stop ends the turn, so the gateway is no longer blocked on any prompt it
-    // raised. Drop this session's pending clarify / approval / sudo / secret so
-    // a dead panel (and the sidebar "needs input" dot) can't linger and accept
-    // an answer the backend will reject.
-    clearAllPrompts(sessionId)
-    clearClarifyRequest(undefined, sessionId)
-
-    try {
-      await requestGateway('session.interrupt', { session_id: sessionId })
-
-      if (!options?.preserveBusyUntilSettled) {
-        releaseBusy()
-      }
-    } catch (err) {
-      let stopError = err
-
-      if (isSessionNotFoundError(err) && selectedStoredSessionIdRef.current) {
-        try {
-          const resumed = await requestGateway<{ session_id: string }>('session.resume', {
-            session_id: selectedStoredSessionIdRef.current,
-            source: 'desktop'
-          })
-
-          const recoveredId = resumed?.session_id
-
-          if (recoveredId) {
-            activeSessionIdRef.current = recoveredId
-            await requestGateway('session.interrupt', { session_id: recoveredId })
-            // The original runtime no longer exists, so it cannot emit the
-            // settle event a notification preemption would otherwise await.
-            releaseBusy()
-
-            return
-          }
-        } catch (resumeErr) {
-          stopError = resumeErr
+        if (sessionId) {
+          updateSessionState(sessionId, state => (state.busy ? { ...state, busy: false } : state))
         }
       }
 
-      releaseBusy()
-      notifyError(stopError, copy.stopFailed)
-    }
-  }, [
-    activeSessionId,
-    activeSessionIdRef,
-    busyRef,
-    copy.stopFailed,
-    requestGateway,
-    selectedStoredSessionIdRef,
-    updateSessionState
-  ])
+      setAwaitingResponse(false)
+
+      const finalizeMessages = (messages: ChatMessage[], streamId?: string | null) =>
+        messages
+          .filter(message => !((message.pending || message.id === streamId) && !chatMessageText(message).trim()))
+          .map(message => (message.pending || message.id === streamId ? { ...message, pending: false } : message))
+
+      if (!sessionId) {
+        releaseBusy()
+        setMessages(finalizeMessages($messages.get()))
+
+        return
+      }
+
+      updateSessionState(sessionId, state => {
+        const streamId = state.streamId
+        const messages = finalizeMessages(state.messages, streamId)
+
+        return {
+          ...state,
+          messages,
+          busy: options?.preserveBusyUntilSettled ? state.busy : false,
+          awaitingResponse: false,
+          streamId: null,
+          pendingBranchGroup: null,
+          needsInput: false,
+          interrupted: true
+        }
+      })
+
+      clearSessionTodos(sessionId)
+      clearSessionSubagents(sessionId)
+      resetSessionBackground(sessionId)
+      // Stop ends the turn, so the gateway is no longer blocked on any prompt it
+      // raised. Drop this session's pending clarify / approval / sudo / secret so
+      // a dead panel (and the sidebar "needs input" dot) can't linger and accept
+      // an answer the backend will reject.
+      clearAllPrompts(sessionId)
+      clearClarifyRequest(undefined, sessionId)
+
+      try {
+        await requestGateway('session.interrupt', { session_id: sessionId })
+
+        if (!options?.preserveBusyUntilSettled) {
+          releaseBusy()
+        }
+      } catch (err) {
+        let stopError = err
+
+        if (isSessionNotFoundError(err) && selectedStoredSessionIdRef.current) {
+          try {
+            const resumed = await requestGateway<{ session_id: string }>('session.resume', {
+              session_id: selectedStoredSessionIdRef.current,
+              source: 'desktop'
+            })
+
+            const recoveredId = resumed?.session_id
+
+            if (recoveredId) {
+              activeSessionIdRef.current = recoveredId
+              await requestGateway('session.interrupt', { session_id: recoveredId })
+              // The original runtime no longer exists, so it cannot emit the
+              // settle event a notification preemption would otherwise await.
+              releaseBusy()
+
+              return
+            }
+          } catch (resumeErr) {
+            stopError = resumeErr
+          }
+        }
+
+        releaseBusy()
+        notifyError(stopError, copy.stopFailed)
+      }
+    },
+    [
+      activeSessionId,
+      activeSessionIdRef,
+      busyRef,
+      copy.stopFailed,
+      requestGateway,
+      selectedStoredSessionIdRef,
+      updateSessionState
+    ]
+  )
 
   // Steer = nudge the live turn without interrupting: the gateway appends the
   // text to the next tool result so the model reads it on its next iteration
