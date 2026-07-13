@@ -2,11 +2,15 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from run_agent import AIAgent
 from agent.context_compressor import ContextCompressor
 
 
-def _make_agent_with_compressor(config_context_length=None) -> AIAgent:
+def _make_agent_with_compressor(
+    config_context_length=None, global_threshold=0.50,
+) -> AIAgent:
     """Build a minimal AIAgent with a context_compressor, skipping __init__."""
     agent = AIAgent.__new__(AIAgent)
 
@@ -25,7 +29,7 @@ def _make_agent_with_compressor(config_context_length=None) -> AIAgent:
     # Context compressor with primary model values
     compressor = ContextCompressor(
         model="primary-model",
-        threshold_percent=0.50,
+        threshold_percent=global_threshold,
         base_url="https://openrouter.ai/api/v1",
         api_key="sk-primary",
         provider="openrouter",
@@ -73,3 +77,66 @@ def test_switch_model_without_config_context_length():
         mock_ctx_len.assert_called_once()
         call_kwargs = mock_ctx_len.call_args.kwargs
         assert call_kwargs.get("config_context_length") is None
+
+
+@pytest.mark.parametrize("codex_context_length", [272_000, 372_000])
+@patch("agent.model_metadata.get_model_context_length")
+def test_switch_model_threshold_round_trip(mock_ctx_len, codex_context_length):
+    """A known bounded custom Codex route raises, then GLM restores global."""
+    mock_ctx_len.side_effect = [codex_context_length, 340_000]
+    # Deliberately omit the new agent attributes: direct callers that construct
+    # a bare agent must capture the compressor's configured 0.75 on first use.
+    agent = _make_agent_with_compressor(
+        config_context_length=None, global_threshold=0.75,
+    )
+
+    agent.switch_model(
+        "gpt-5.6-sol",
+        "custom",
+        api_key="sk-sudo",
+        base_url="https://coding.sudoai.cc/v1",
+        api_mode="codex_responses",
+    )
+
+    assert agent._compression_global_threshold == 0.75
+    assert agent.context_compressor._configured_threshold_percent == 0.85
+    assert agent.context_compressor.threshold_percent == 0.85
+    assert agent.context_compressor.threshold_tokens == int(codex_context_length * 0.85)
+
+    agent.switch_model(
+        "glm-5.2-heavy",
+        "custom",
+        api_key="sk-sudo",
+        base_url="https://coding.sudoai.cc/v1",
+        api_mode="chat_completions",
+    )
+
+    assert agent.context_compressor.context_length == 340_000
+    assert agent.context_compressor._configured_threshold_percent == 0.75
+    assert agent.context_compressor.threshold_percent == 0.75
+    assert agent.context_compressor.threshold_tokens == int(340_000 * 0.75)
+    assert mock_ctx_len.call_count == 2
+
+
+@pytest.mark.parametrize("codex_context_length", [272_000, 372_000])
+@patch("agent.model_metadata.get_model_context_length")
+def test_switch_model_codex_autoraise_respects_opt_out(mock_ctx_len, codex_context_length):
+    mock_ctx_len.return_value = codex_context_length
+    agent = _make_agent_with_compressor(
+        config_context_length=None, global_threshold=0.75,
+    )
+    agent._compression_global_threshold = 0.75
+    agent._codex_gpt55_autoraise = False
+
+    agent.switch_model(
+        "gpt-5.6-sol",
+        "custom",
+        api_key="sk-sudo",
+        base_url="https://coding.sudoai.cc/v1",
+        api_mode="codex_responses",
+    )
+
+    assert agent.context_compressor._configured_threshold_percent == 0.75
+    assert agent.context_compressor.threshold_percent == 0.75
+    assert agent.context_compressor.threshold_tokens == int(codex_context_length * 0.75)
+    mock_ctx_len.assert_called_once()
