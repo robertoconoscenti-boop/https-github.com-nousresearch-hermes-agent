@@ -53,7 +53,7 @@ def test_switch_api_key_changes_provider_when_requested():
     new_client = MagicMock(name="NewClient")
     agent._create_openai_client = lambda *_a, **_kw: new_client
 
-    switch_api_key(agent, "ds-key-new", provider="deepseek")
+    switch_api_key(agent, "ds-key-new", provider="deepseek", base_url="https://api.deepseek.com/v1")
 
     assert agent.provider == "deepseek"
     assert agent.model == "x-ai/grok-4"

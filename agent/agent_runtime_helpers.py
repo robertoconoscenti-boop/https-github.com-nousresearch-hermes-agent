@@ -2151,7 +2151,7 @@ def switch_model(agent, new_model, new_provider, api_key='', base_url='', api_mo
                 exc_info=True,
             )
 
-def switch_api_key(agent, api_key: str, provider: str = ""):
+def switch_api_key(agent, api_key: str, provider: str = "", base_url: str = ""):
     """Switch the API key in-place for a live agent while keeping model/provider.
 
     This is the runtime half of the ``/apikey`` slash command.  It reuses the
@@ -2176,12 +2176,14 @@ def switch_api_key(agent, api_key: str, provider: str = ""):
     target_provider = provider or getattr(agent, "provider", "")
     target_model = getattr(agent, "model", "")
 
-    # Preserve base_url when staying on the same provider; let switch_model
-    # resolve it when moving providers.
-    if target_provider == getattr(agent, "provider", ""):
-        base_url = getattr(agent, "base_url", "")
-    else:
-        base_url = ""
+    # Preserve base_url when staying on the same provider; use the explicitly
+    # passed base_url when changing providers. Callers (apikey_switch.py) resolve
+    # the base_url from provider config before calling.
+    if not base_url:
+        if target_provider == getattr(agent, "provider", ""):
+            base_url = getattr(agent, "base_url", "")
+        else:
+            base_url = ""
 
     return switch_model(
         agent,
