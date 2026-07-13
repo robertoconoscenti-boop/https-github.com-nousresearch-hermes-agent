@@ -9,6 +9,7 @@ import { persistString, storedString } from '@/lib/storage'
 import {
   $petAtRest,
   $petInfo,
+  $petMotion,
   $petRoam,
   $petRoamDir,
   clearPetUnread,
@@ -22,6 +23,7 @@ import { $gatewayState } from '@/store/session'
 import { isSecondaryWindow } from '@/store/windows'
 import { useTheme } from '@/themes/context'
 
+import { shouldEnablePetGaze } from './pet-look'
 import { PetSprite, roamWalkRow } from './pet-sprite'
 import { usePetRoam } from './use-pet-roam'
 import { type PetZoomAnchor, usePetZoomGesture } from './use-pet-zoom-gesture'
@@ -44,6 +46,8 @@ interface PetInfoMeta {
   displayName?: string
   scale?: number
   spritesheetRevision?: string
+  spriteVersionNumber?: number
+  lookDirectionCount?: number
 }
 
 function samePetRevision(info: PetInfo, meta: PetInfoMeta): boolean {
@@ -53,7 +57,9 @@ function samePetRevision(info: PetInfo, meta: PetInfoMeta): boolean {
     info.slug === meta.slug &&
     info.displayName === meta.displayName &&
     info.scale === meta.scale &&
-    info.spritesheetRevision === meta.spritesheetRevision
+    info.spritesheetRevision === meta.spritesheetRevision &&
+    info.spriteVersionNumber === meta.spriteVersionNumber &&
+    info.lookDirectionCount === meta.lookDirectionCount
   )
 }
 
@@ -118,6 +124,7 @@ export function FloatingPet() {
   const overlayActive = useStore($petOverlayActive)
   const roamEnabled = useStore($petRoam)
   const atRest = useStore($petAtRest)
+  const motion = useStore($petMotion)
   const roamDir = useStore($petRoamDir)
   const routeOverlayOpen = useRouteOverlayActive()
 
@@ -128,6 +135,7 @@ export function FloatingPet() {
   const spriteWrapRef = useRef<HTMLDivElement | null>(null)
   const petW = (info.frameW ?? 192) * (info.scale ?? 0.33)
   const petH = (info.frameH ?? 208) * (info.scale ?? 0.33)
+  const gazeEnabled = shouldEnablePetGaze(info, atRest, motion, roamDir)
   // Soft contact shadow, sized off the pet so every scale/species grounds the
   // same way (cf. lairp's per-actor feet ellipse). Lighter on light backgrounds.
   const shadowW = Math.round(petW * 0.55)
@@ -189,7 +197,9 @@ export function FloatingPet() {
             current.displayName === next.displayName &&
             current.scale === next.scale &&
             current.spritesheetRevision &&
-            current.spritesheetRevision === next.spritesheetRevision
+            current.spritesheetRevision === next.spritesheetRevision &&
+            current.spriteVersionNumber === next.spriteVersionNumber &&
+            current.lookDirectionCount === next.lookDirectionCount
           ) {
             return
           }
@@ -322,10 +332,10 @@ export function FloatingPet() {
       el.style.top = `${next.y}px`
 
       if (spriteWrapRef.current) {
-        spriteWrapRef.current.style.transform = facing(next.x, petW)
+        spriteWrapRef.current.style.transform = gazeEnabled ? 'none' : facing(next.x, petW)
       }
     },
-    [clamp, petW]
+    [clamp, gazeEnabled, petW]
   )
 
   const onPointerUp = useCallback((e: React.PointerEvent) => {
@@ -397,7 +407,7 @@ export function FloatingPet() {
   })
 
   // While roaming, drive the directional run row + mirror from the travel
-  // direction; at rest, fall back to the inward-facing static mascot.
+  // direction; validated v2 pets use their fixed look cells while resting.
   const walk = roamWalkRow(roamDir, info.stateRows)
 
   // While popped out, the desktop overlay window owns the mascot — hide the
@@ -442,11 +452,12 @@ export function FloatingPet() {
         style={{
           lineHeight: 0,
           position: 'relative',
-          transform: roamDir !== 0 ? (walk.mirror ? 'scaleX(-1)' : 'none') : facing(position.x, petW),
+          transform:
+            roamDir !== 0 ? (walk.mirror ? 'scaleX(-1)' : 'none') : gazeEnabled ? 'none' : facing(position.x, petW),
           zIndex: 1
         }}
       >
-        <PetSprite info={info} rowOverride={walk.row} />
+        <PetSprite info={info} lookAtPointer={gazeEnabled} rowOverride={walk.row} />
       </div>
       {/* Hearts puff off the pet; its celebrate ("yay"/jump) pose is driven by
           burstVibeHearts's router. */}

@@ -14,6 +14,7 @@ import threading
 import time
 import uuid
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -6578,6 +6579,7 @@ def _pet_payload_cache_key(pet, *, scale: float) -> tuple | None:
         stat.st_size,
         pet.slug,
         pet.display_name,
+        getattr(pet, "sprite_version_number", 1),
         round(scale, 4),
     )
 
@@ -6592,6 +6594,49 @@ def _clone_pet_payload(payload: dict) -> dict:
     if isinstance(payload.get("stateRows"), list):
         out["stateRows"] = list(payload["stateRows"])
     return out
+
+
+@lru_cache(maxsize=32)
+def _pet_v2_cells_valid(spritesheet: str, mtime_ns: int, size: int) -> bool:
+    """Validate and cache the geometry/content required by the v2 gaze contract."""
+    del mtime_ns, size  # cache-key revision inputs; the path is the value input
+    from PIL import Image
+
+    from agent.pet import constants
+
+    with Image.open(spritesheet) as image:
+        if image.width != constants.FRAME_W * 8 or image.height != constants.FRAME_H * 11:
+            return False
+
+        rgba = image.convert("RGBA")
+        required_cells = [(0, 6), *[(9 + index // 8, index % 8) for index in range(16)]]
+        for row, column in required_cells:
+            left = column * constants.FRAME_W
+            top = row * constants.FRAME_H
+            alpha_extrema = rgba.crop(
+                (left, top, left + constants.FRAME_W, top + constants.FRAME_H)
+            ).getchannel("A").getextrema()
+            alpha_max = alpha_extrema[1]
+            if not isinstance(alpha_max, (int, float)) or alpha_max <= 8:
+                return False
+    return True
+
+
+def _pet_look_direction_count(pet) -> int:
+    """Return the supported v2 gaze-frame count, gated by manifest and sheet."""
+    if getattr(pet, "sprite_version_number", 1) != 2:
+        return 0
+    try:
+        stat = pet.spritesheet.stat()
+        return (
+            16
+            if _pet_v2_cells_valid(
+                str(pet.spritesheet), stat.st_mtime_ns, stat.st_size
+            )
+            else 0
+        )
+    except Exception:  # noqa: BLE001 - cosmetic, never break the surface
+        return 0
 
 
 def _pet_row_frame_counts(spritesheet) -> dict:
@@ -6663,6 +6708,8 @@ def _pet_sprite_payload(pet, *, scale: float) -> dict:
         "mime": mime,
         "spritesheetBase64": base64.standard_b64encode(raw).decode("ascii"),
         "spritesheetRevision": _pet_sheet_revision(pet.spritesheet),
+        "spriteVersionNumber": getattr(pet, "sprite_version_number", 1),
+        "lookDirectionCount": _pet_look_direction_count(pet),
         "frameW": constants.FRAME_W,
         "frameH": constants.FRAME_H,
         "framesPerState": constants.FRAMES_PER_STATE,
@@ -6763,6 +6810,8 @@ def _(rid, params: dict) -> dict:
                 "displayName": pet.display_name,
                 "scale": scale,
                 "spritesheetRevision": _pet_sheet_revision(pet.spritesheet),
+                "spriteVersionNumber": getattr(pet, "sprite_version_number", 1),
+                "lookDirectionCount": _pet_look_direction_count(pet),
             },
         )
     except Exception as exc:  # noqa: BLE001 - cosmetic, never break the surface
