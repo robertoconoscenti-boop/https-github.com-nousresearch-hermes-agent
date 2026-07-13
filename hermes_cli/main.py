@@ -6359,9 +6359,10 @@ def _update_via_zip(args):
             f"  ✓ Cleared {removed} stale __pycache__ director{'y' if removed == 1 else 'ies'}"
         )
 
-    # Reinstall Python dependencies. Prefer .[all], but if one optional extra
-    # breaks on this machine, keep base deps and reinstall the remaining extras
-    # individually so update does not silently strip working capabilities.
+    # Refresh Python dependencies: hash-verified `uv sync --locked --inexact`
+    # from uv.lock first, falling back to `uv pip install -e .[all]`. If one
+    # optional extra breaks on this machine, keep base deps and reinstall the
+    # remaining extras individually so update does not strip capabilities.
     print("→ Updating Python dependencies...")
 
     from hermes_cli.managed_uv import ensure_uv, update_managed_uv
@@ -7615,8 +7616,9 @@ def _refresh_active_lazy_features() -> None:
 
     When pyproject.toml's ``[all]`` extra was slimmed down (May 2026), most
     optional backends moved to ``tools/lazy_deps.py`` and only install on
-    first use. ``hermes update`` runs ``uv pip install -e .[all]`` which
-    leaves those packages untouched — so if we bump a pin in
+    first use. ``hermes update`` refreshes deps with ``uv sync --inexact``
+    (or the ``uv pip install -e .[all]`` fallback) — both of which
+    leave those packages untouched — so if we bump a pin in
     :data:`LAZY_DEPS` (CVE response, transitive bug fix), users who already
     activated the backend keep the stale version forever.
 
@@ -7678,6 +7680,90 @@ def _refresh_active_lazy_features() -> None:
         print("  `hermes update` once the upstream issue is resolved.")
 
 
+def _preferred_project_env_dir() -> Path:
+    """Return the project environment directory Hermes-owned sync flows target.
+
+    Installer-managed source installs create ``venv`` (scripts/install.sh,
+    setup-hermes.sh, and scripts/install.ps1 all run uv with
+    ``UV_PROJECT_ENVIRONMENT=<install>/venv``), and the Windows update
+    protections (:func:`_venv_scripts_dir`, the concurrent-instance guard)
+    key off the same directory — so ``venv`` stays first. ``.venv`` is
+    honored for manual ``uv sync`` clones. Defaults to ``venv`` when neither
+    exists yet, matching what the installers would create.
+    """
+    legacy_venv = PROJECT_ROOT / "venv"
+    dot_venv = PROJECT_ROOT / ".venv"
+    if legacy_venv.is_dir():
+        return legacy_venv
+    if dot_venv.is_dir():
+        return dot_venv
+    return legacy_venv
+
+
+def _sync_project_dependencies_from_lockfile(
+    uv_bin: str,
+    *,
+    env: dict[str, str] | None,
+    group: str,
+    scripts_dir: Path | None,
+) -> dict[str, str] | None:
+    """Primary dependency tier for updates: hash-verified ``uv sync`` from uv.lock.
+
+    Mirrors the installers' primary tier (``uv sync --extra all --locked``
+    pointed at the managed env via ``UV_PROJECT_ENVIRONMENT``): the lockfile
+    records SHA256 hashes for every wheel/sdist, so syncing from it installs
+    the exact audited dependency set, whereas ``uv pip install -e .[all]``
+    re-resolves transitives fresh from PyPI on every update (the
+    "dependency got worm-poisoned overnight" failure mode the installers
+    already guard against).
+
+    Two flags are load-bearing:
+
+    - ``--inexact`` — plain ``uv sync`` prunes packages that aren't in the
+      lockfile, which would uninstall lazy-installed backends
+      (``tools/lazy_deps.py``), memory-provider SDKs, and anything users
+      added with ``uv pip install``. ``--inexact`` only adds/upgrades.
+    - ``--locked`` — fail fast when uv.lock is stale (e.g. a fork with a
+      modified pyproject.toml) instead of silently re-locking; the caller
+      then falls back to the editable-install cascade.
+
+    Returns the environment the sync ran with on success, so follow-up
+    verification targets the env that was actually written to. Returns
+    ``None`` — never raises — when the sync tier is unavailable or fails,
+    so the caller can fall back to the proven ``uv pip install -e`` cascade.
+    """
+    if not (PROJECT_ROOT / "uv.lock").is_file():
+        return None
+
+    env_dir = _preferred_project_env_dir()
+    sync_env = {**(env if env is not None else os.environ)}
+    sync_env["UV_PROJECT_ENVIRONMENT"] = str(env_dir)
+    sync_env["VIRTUAL_ENV"] = str(env_dir)
+    # Pin uv to the env's existing interpreter so an inherited UV_PYTHON (or
+    # a requires-python drift) can't make uv recreate the venv out from under
+    # the running process — same guard scripts/install.sh applies before its
+    # sync tier.
+    env_python = (
+        env_dir
+        / ("Scripts" if _is_windows() else "bin")
+        / ("python.exe" if _is_windows() else "python")
+    )
+    if env_python.exists():
+        sync_env["UV_PYTHON"] = str(env_python)
+
+    cmd = [uv_bin, "sync", "--locked", "--inexact", "--extra", group]
+    print("  → Syncing dependencies from uv.lock (hash-verified)...")
+    try:
+        _run_quarantined_install(cmd, env=sync_env, scripts_dir=scripts_dir)
+    except (subprocess.CalledProcessError, OSError):
+        print(
+            "  ⚠ Lockfile sync failed or unavailable — falling back to "
+            "editable install..."
+        )
+        return None
+    return sync_env
+
+
 def _install_python_dependencies_with_optional_fallback(
     install_cmd_prefix: list[str],
     *,
@@ -7686,8 +7772,12 @@ def _install_python_dependencies_with_optional_fallback(
 ) -> None:
     """Install base deps plus as many optional extras as the environment supports.
 
-    By default this targets ``.[all]``; Termux callers can pass
-    ``group='termux-all'`` to use the curated Android-compatible profile.
+    uv-capable callers (prefix ``[<uv>, "pip"]``) first get a hash-verified
+    ``uv sync --locked --inexact`` from uv.lock; on any failure — or for
+    plain ``python -m pip`` prefixes — this falls back to the editable
+    ``pip install`` cascade below. By default that targets ``.[all]``;
+    Termux callers can pass ``group='termux-all'`` to use the curated
+    Android-compatible profile.
 
     On Windows, pre-renames live ``hermes.exe`` / ``hermes-gateway.exe`` shims
     in the venv Scripts dir before each install attempt so uv can write fresh
@@ -7700,6 +7790,33 @@ def _install_python_dependencies_with_optional_fallback(
         _run_quarantined_install(
             install_cmd_prefix + args, env=env, scripts_dir=scripts_dir
         )
+
+    # Primary tier: hash-verified lockfile sync. Every uv-capable call site
+    # passes exactly ``[<uv-binary>, "pip"]``; plain ``python -m pip``
+    # prefixes skip straight to the editable cascade. Termux stays on the
+    # proven pip cascade: its update path prebuilds an Android-compatible
+    # psutil (see ``_install_psutil_android_compat``) that an exact
+    # ``--locked`` sync could fight.
+    if (
+        len(install_cmd_prefix) == 2
+        and install_cmd_prefix[1] == "pip"
+        and not _is_termux_env(env)
+    ):
+        sync_env = _sync_project_dependencies_from_lockfile(
+            install_cmd_prefix[0], env=env, group=group, scripts_dir=scripts_dir
+        )
+        if sync_env is not None:
+            # Belt-and-suspenders on the new mechanism: verify base deps
+            # actually landed (same rationale as the cascade's tail below)
+            # and that entry-point shims survived on Windows. Use the env the
+            # sync actually ran with, so verification (and any repair
+            # reinstall) targets the environment that was just written to —
+            # including when it resolved to ``.venv`` instead of ``venv``.
+            _verify_core_dependencies_installed(
+                install_cmd_prefix, env=sync_env, group=group
+            )
+            _verify_console_scripts_installed(install_cmd_prefix, env=sync_env)
+            return
 
     try:
         _install(["install", "-e", f".[{group}]"])
@@ -9908,9 +10025,11 @@ def _cmd_update_impl(args, gateway_mode: bool):
         if is_fork and branch == "main":
             _sync_with_upstream_if_needed(git_cmd, PROJECT_ROOT)
 
-        # Reinstall Python dependencies. Prefer .[all], but if one optional extra
-        # breaks on this machine, keep base deps and reinstall the remaining extras
-        # individually so update does not silently strip working capabilities.
+        # Refresh Python dependencies: hash-verified `uv sync --locked
+        # --inexact` from uv.lock first, falling back to `uv pip install -e
+        # .[all]`. If one optional extra breaks on this machine, keep base
+        # deps and reinstall the remaining extras individually so update
+        # does not strip capabilities.
         #
         # Drop the interrupted-install breadcrumb BEFORE touching the venv. If
         # the install is killed mid-flight (Ctrl-C, terminal close, WSL OOM),
@@ -12101,11 +12220,24 @@ def cmd_dashboard(args):
         import uvicorn  # noqa: F401
     except ImportError as e:
         print("Web UI dependencies not installed (need fastapi + uvicorn).")
+        # Prefer a hash-verified lockfile sync pinned at this interpreter's
+        # environment; only suggest it when we're actually inside a venv so
+        # UV_PROJECT_ENVIRONMENT can't point uv at a system prefix.
+        in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+        if in_venv:
+            repair_lines = (
+                f"  UV_PROJECT_ENVIRONMENT={sys.prefix} "
+                "uv sync --locked --inexact --extra web\n"
+                f"  (fallback: {sys.executable} -m pip install -e '.[web]')"
+            )
+        else:
+            repair_lines = (
+                f"  {sys.executable} -m pip install -e '.[web]'\n"
+                "If `pip` is missing in this venv, use:  uv pip install -e '.[web]'"
+            )
         print(
-            f"Re-install the package into this interpreter so metadata updates apply:\n"
-            f"  cd {PROJECT_ROOT}\n"
-            f"  {sys.executable} -m pip install -e .\n"
-            "If `pip` is missing in this venv, use:  uv pip install -e ."
+            f"Install the web extra into this interpreter's environment:\n"
+            f"  cd {PROJECT_ROOT}\n" + repair_lines
         )
         print(f"Import error: {e}")
         sys.exit(1)
