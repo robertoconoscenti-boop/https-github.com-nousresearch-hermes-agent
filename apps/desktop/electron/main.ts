@@ -32,6 +32,11 @@ import nodePty from 'node-pty'
 
 import { dashboardFallbackArgs, sourceDeclaresServe } from './backend-command'
 import { buildDesktopBackendEnv, normalizeHermesHomeRoot } from './backend-env'
+import {
+  cleanupFailedPoolBackend,
+  terminatePoolBackendEntry,
+  watchPoolBackendChild
+} from './backend-pool-lifecycle'
 import { canImportHermesCli, verifyHermesCli } from './backend-probes'
 import { waitForDashboardPortAnnouncement } from './backend-ready'
 import { detectRemoteDisplay, isWindowsBinaryPathInWsl, isWslEnvironment } from './bootstrap-platform'
@@ -65,7 +70,6 @@ import {
 } from './desktop-uninstall'
 import { installEmbedReferer } from './embed-referer'
 import { readDirForIpc } from './fs-read-dir'
-import { resolvePickerDefaultPath } from './wsl-path-bridge'
 import { probeGatewayWebSocket } from './gateway-ws-probe'
 import { scanGitRepos } from './git-repo-scan'
 import {
@@ -128,6 +132,7 @@ import {
 import { readWindowsUserEnvVar } from './windows-user-env'
 import { isPackagedInstallPath as isPackagedInstallPathUnderRoots } from './workspace-cwd'
 import { readWslWindowsClipboardImage } from './wsl-clipboard-image'
+import { resolvePickerDefaultPath } from './wsl-path-bridge'
 
 const USER_DATA_OVERRIDE = process.env.HERMES_DESKTOP_USER_DATA_DIR
 
@@ -6451,7 +6456,10 @@ async function ensureBackend(profile) {
 
   const entry = { process: null, port: null, token: null, connectionPromise: null, lastActiveAt: Date.now() }
   entry.connectionPromise = spawnPoolBackend(key, entry).catch(error => {
-    backendPool.delete(key)
+    void cleanupFailedPoolBackend(backendPool, key, entry, {
+      stopBackendChild,
+      waitForBackendExit
+    }).catch(() => {})
     throw error
   })
   backendPool.set(key, entry)
@@ -6602,19 +6610,19 @@ async function spawnPoolBackend(profile, entry) {
     rejectStart = reject
   })
 
-  child.once('error', error => {
-    rememberLog(`Hermes backend for profile "${profile}" failed to start: ${error.message}`)
-    backendPool.delete(profile)
-    rejectStart?.(error)
-  })
-  child.once('exit', (code, signal) => {
-    rememberLog(`Hermes backend for profile "${profile}" exited (${signal || code})`)
-    backendPool.delete(profile)
+  watchPoolBackendChild(backendPool, profile, entry, child, {
+    onError: error => {
+      rememberLog(`Hermes backend for profile "${profile}" failed to start: ${error.message}`)
+      rejectStart?.(error)
+    },
+    onExit: (code, signal) => {
+      rememberLog(`Hermes backend for profile "${profile}" exited (${signal || code})`)
 
-    if (!ready) {
-      rejectStart?.(
-        new Error(`Hermes backend for profile "${profile}" exited before it became ready (${signal || code}).`)
-      )
+      if (!ready) {
+        rejectStart?.(
+          new Error(`Hermes backend for profile "${profile}" exited before it became ready (${signal || code}).`)
+        )
+      }
     }
   })
 
@@ -6659,7 +6667,7 @@ function stopPoolBackend(profile) {
     return
   }
   backendPool.delete(profile)
-  stopBackendChild(entry.process)
+  void terminatePoolBackendEntry(entry, { stopBackendChild, waitForBackendExit }).catch(() => {})
 }
 
 async function teardownPoolBackendAndWait(profile) {
@@ -6669,10 +6677,7 @@ async function teardownPoolBackendAndWait(profile) {
     return
   }
   backendPool.delete(profile)
-
-  stopBackendChild(entry.process)
-
-  await waitForBackendExit(entry.process)
+  await terminatePoolBackendEntry(entry, { stopBackendChild, waitForBackendExit })
 }
 
 function stopAllPoolBackends() {
