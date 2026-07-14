@@ -1368,11 +1368,11 @@ def _reload_runtime_env_preserving_config_authority() -> None:
     _bridge_max_turns_from_config(_hermes_home)
 
 
-def _bridge_max_turns_from_config(home: "Path") -> None:
-    """Bridge config.yaml agent.max_turns into HERMES_MAX_ITERATIONS (a global)."""
+def _read_config_max_iterations(home: "Path") -> int | None:
+    """Return config.yaml's authoritative agent.max_turns value when present."""
     config_path = home / 'config.yaml'
     if not config_path.exists():
-        return
+        return None
     try:
         import yaml as _yaml
         with open(config_path, encoding="utf-8") as f:
@@ -1389,20 +1389,59 @@ def _bridge_max_turns_from_config(home: "Path") -> None:
         except Exception:
             pass
     except Exception:
-        return
+        return None
 
-    agent_cfg = cfg.get("agent", {})
-    if isinstance(agent_cfg, dict) and "max_turns" in agent_cfg:
-        os.environ["HERMES_MAX_ITERATIONS"] = str(agent_cfg["max_turns"])
+    agent_cfg = cfg.get("agent")
+    candidates = []
+    if isinstance(agent_cfg, dict):
+        candidates.append(agent_cfg.get("max_turns"))
+    # Legacy root-level max_turns (normalized into agent.max_turns by
+    # hermes_cli.config._normalize_max_turns_config); agent.max_turns wins.
+    candidates.append(cfg.get("max_turns"))
+    for value in candidates:
+        if value is None:
+            continue
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _bridge_max_turns_from_config(home: "Path") -> None:
+    """Bridge config.yaml agent.max_turns into HERMES_MAX_ITERATIONS (a global)."""
+    max_iterations = _read_config_max_iterations(home)
+    if max_iterations is not None:
+        os.environ["HERMES_MAX_ITERATIONS"] = str(max_iterations)
+
+
+def _resolve_gateway_max_iterations(
+    default: int = 90,
+    *,
+    reload_runtime_env: bool = False,
+) -> int:
+    """Resolve the per-turn iteration cap with config.yaml as source of truth.
+
+    ``~/.hermes/.env`` may contain stale ``HERMES_MAX_ITERATIONS`` values from
+    older setup flows. Always prefer config.yaml ``agent.max_turns`` when it is
+    present; consult the environment only when config omits the key.
+    """
+    if reload_runtime_env:
+        _reload_runtime_env_preserving_config_authority()
+
+    max_iterations = _read_config_max_iterations(_hermes_home)
+    if max_iterations is not None:
+        os.environ["HERMES_MAX_ITERATIONS"] = str(max_iterations)
+        return max_iterations
+    try:
+        return int(os.getenv("HERMES_MAX_ITERATIONS", str(default)))
+    except (TypeError, ValueError):
+        return default
 
 
 def _current_max_iterations() -> int:
     """Return the current per-turn iteration budget after runtime env refresh."""
-    _reload_runtime_env_preserving_config_authority()
-    try:
-        return int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
-    except (TypeError, ValueError):
-        return 90
+    return _resolve_gateway_max_iterations(reload_runtime_env=True)
 
 
 from contextlib import contextmanager as _contextmanager
@@ -6825,7 +6864,7 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         # config.yaml → env bridge did the right thing at a glance (instead
         # of silently running at a stale .env value for weeks).
         try:
-            _effective_max_iter = int(os.getenv("HERMES_MAX_ITERATIONS", "90"))
+            _effective_max_iter = _resolve_gateway_max_iterations()
             logger.info(
                 "Agent budget: max_iterations=%d (agent.max_turns from config.yaml, "
                 "or HERMES_MAX_ITERATIONS from .env, or default 90)",
