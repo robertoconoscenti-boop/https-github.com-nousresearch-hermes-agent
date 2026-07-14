@@ -21,6 +21,8 @@ from plugins.memory.hindsight import (
     RECALL_SCHEMA,
     REFLECT_SCHEMA,
     RETAIN_SCHEMA,
+    _CLIENT_REQUIREMENT,
+    _client_version_supported,
     _load_config,
     _build_embedded_profile_env,
     _normalize_observation_scopes,
@@ -1819,3 +1821,69 @@ def test_save_config_sets_owner_only_permissions(tmp_path):
     assert config_file.exists()
     mode = stat.S_IMODE(config_file.stat().st_mode)
     assert mode == 0o600, f"Expected 0o600 (owner-only), got {oct(mode)}"
+
+
+class TestClientVersionGate:
+    """The bounded hindsight-client requirement (>=0.8.4,<0.9) is only declared
+    in packaging metadata, which governs fresh resolver installs. The provider's
+    own runtime install/upgrade path must enforce the SAME bound, otherwise an
+    already-installed out-of-range client (below the floor, or a future >=0.9)
+    is used as-is and the upper bound is bypassed.
+    """
+
+    def test_client_requirement_is_bounded(self):
+        # Guards the single source of truth the install paths interpolate.
+        assert _CLIENT_REQUIREMENT == "hindsight-client>=0.8.4,<0.9"
+
+    @pytest.mark.parametrize(
+        "installed,supported",
+        [
+            ("0.6.1", False),        # below the floor — the old pin
+            ("0.8.4", True),         # exactly the floor
+            ("0.8.99", True),        # within the range
+            ("0.9.0", False),        # at the exclusive cap
+            ("1.2.0", False),        # above the cap
+            (None, False),           # metadata missing
+            ("not-a-version", False),  # malformed
+        ],
+    )
+    def test_version_range_membership(self, installed, supported):
+        assert _client_version_supported(installed) is supported
+
+    def _run_gate(self, monkeypatch, installed):
+        """Drive _ensure_supported_client with a faked installed version and a
+        captured subprocess.run, returning the mock for assertions."""
+        monkeypatch.setattr("importlib.metadata.version", lambda dist: installed)
+        monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/uv")
+        run = MagicMock()
+        monkeypatch.setattr("subprocess.run", run)
+        HindsightMemoryProvider()._ensure_supported_client()
+        return run
+
+    def test_below_floor_reinstalls_bounded_spec(self, monkeypatch):
+        run = self._run_gate(monkeypatch, "0.6.1")
+        run.assert_called_once()
+        cmd = run.call_args.args[0]
+        # The bounded requirement (not a bare `>=floor`) is what gets installed.
+        assert cmd[-1] == _CLIENT_REQUIREMENT
+        assert "--upgrade" in cmd
+
+    def test_above_cap_reinstalls_bounded_spec(self, monkeypatch):
+        # A >=0.9 already in the venv must be re-pinned down into range, not
+        # silently trusted — this is the retain half of the bypass.
+        run = self._run_gate(monkeypatch, "0.9.1")
+        run.assert_called_once()
+        assert run.call_args.args[0][-1] == _CLIENT_REQUIREMENT
+
+    def test_in_range_installed_is_left_untouched(self, monkeypatch):
+        run = self._run_gate(monkeypatch, "0.8.5")
+        run.assert_not_called()
+
+    def test_missing_uv_does_not_crash(self, monkeypatch):
+        monkeypatch.setattr("importlib.metadata.version", lambda dist: "0.6.1")
+        monkeypatch.setattr("shutil.which", lambda name: None)
+        run = MagicMock()
+        monkeypatch.setattr("subprocess.run", run)
+        # No uv on PATH: log a hint, never attempt an install, never raise.
+        HindsightMemoryProvider()._ensure_supported_client()
+        run.assert_not_called()
