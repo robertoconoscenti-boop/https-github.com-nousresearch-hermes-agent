@@ -303,6 +303,7 @@ class TestCustomOllamaParity:
             messages=_simple_messages(),
             tools=None,
             provider_profile=get_provider_profile("custom"),
+            provider="ollama",
             reasoning_config={"enabled": False, "effort": "none"},
         )
         assert kw["extra_body"]["think"] is False

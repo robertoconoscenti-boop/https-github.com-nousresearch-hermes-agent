@@ -4,7 +4,7 @@ Covers any endpoint registered as provider="custom", including local
 Ollama instances and OpenAI-compatible reasoning endpoints (GLM-5.2 on
 Volcengine ARK, vLLM, llama.cpp). Key quirks:
   - ollama_num_ctx → extra_body.options.num_ctx (local context window)
-  - reasoning_config disabled → extra_body.think = False
+  - reasoning_config disabled → extra_body.think = False for Ollama endpoints
   - reasoning_config enabled + effort → top-level reasoning_effort
     (the native OpenAI-compatible format GLM/ARK expect; unset omits it
     so the endpoint's server default applies)
@@ -17,7 +17,7 @@ from providers.base import ProviderProfile
 
 
 class CustomProfile(ProviderProfile):
-    """Custom/Ollama local provider — think=false and num_ctx support."""
+    """Custom/Ollama local provider — Ollama thinking and num_ctx support."""
 
     def build_api_kwargs_extras(
         self,
@@ -35,10 +35,9 @@ class CustomProfile(ProviderProfile):
             options["num_ctx"] = ollama_num_ctx
             extra_body["options"] = options
 
-        # Reasoning / thinking control for custom OpenAI-compatible endpoints
-        # (GLM-5.2 on Volcengine ARK, vLLM, Ollama, llama.cpp, …).
+        # Reasoning / thinking control for custom OpenAI-compatible endpoints.
         #
-        #   - disabled  → extra_body.think = False (Ollama's thinking-off flag)
+        #   - disabled Ollama → extra_body.think = False (Ollama's thinking-off flag)
         #   - enabled + effort set → TOP-LEVEL reasoning_effort string, the
         #     format GLM-5.2/ARK and other OpenAI-compatible reasoning APIs
         #     expect (GLM documents "high" and "max"; "max" is its default).
@@ -49,11 +48,23 @@ class CustomProfile(ProviderProfile):
         # Ollama-only flag and thinking is already server-default-on for these
         # backends, so forcing it risks a 400 on GLM/vLLM endpoints that don't
         # recognize it. Mirrors the DeepSeek/Zai profile precedent.
+        provider = str(ctx.get("provider") or "").strip().lower()
+        base_url = str(ctx.get("base_url") or "").strip().lower()
+        # Match the explicit Ollama signatures used by AIAgent's backend
+        # classification. Do not treat arbitrary local/custom endpoints as
+        # Ollama: ``think`` is not part of the OpenAI-compatible API.
+        is_ollama_endpoint = (
+            provider == "ollama"
+            or "ollama" in base_url
+            or ":11434" in base_url
+        )
+
         if reasoning_config and isinstance(reasoning_config, dict):
             _effort = (reasoning_config.get("effort") or "").strip().lower()
             _enabled = reasoning_config.get("enabled", True)
             if _effort == "none" or _enabled is False:
-                extra_body["think"] = False
+                if is_ollama_endpoint:
+                    extra_body["think"] = False
             elif _effort:
                 top_level["reasoning_effort"] = _effort
 

@@ -7,7 +7,8 @@ nothing when reasoning was *enabled*, so a configured ``reasoning_effort``
 was silently dropped for every custom endpoint.
 
 These tests pin the wire-shape contract:
-  - disabled            → extra_body.think = False
+  - disabled Ollama     → extra_body.think = False
+  - disabled generic relay → omit extra_body.think
   - enabled + effort    → top-level reasoning_effort (native OpenAI-compat
                           format GLM/ARK expect), passed through verbatim
                           including ``max``/``xhigh``
@@ -48,20 +49,24 @@ class TestCustomReasoningWireShape:
         assert eb == {}
         assert tl == {}
 
-    def test_disabled_sends_think_false(self, custom_profile):
-        """enabled=False → extra_body.think = False (Ollama thinking-off flag)."""
+    def test_disabled_ollama_sends_think_false(self, custom_profile):
+        """An Ollama-identified endpoint gets the Ollama thinking-off flag."""
         eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": False}, model="glm-5.2"
+            reasoning_config={"enabled": False},
+            base_url="http://localhost:11434/v1",
+            model="glm-5.2",
         )
         assert eb == {"think": False}
         assert tl == {}
 
-    def test_effort_none_sends_think_false(self, custom_profile):
-        """effort='none' is the disable alias → think=False, no effort."""
+    def test_disabled_generic_relay_omits_think(self, custom_profile):
+        """A generic OpenAI-compatible custom relay never receives ``think``."""
         eb, tl = custom_profile.build_api_kwargs_extras(
-            reasoning_config={"enabled": True, "effort": "none"}, model="glm-5.2"
+            reasoning_config={"enabled": True, "effort": "none"},
+            base_url="https://relay.example/v1",
+            model="glm-5.2",
         )
-        assert eb == {"think": False}
+        assert "think" not in eb
         assert tl == {}
 
     @pytest.mark.parametrize(
