@@ -949,7 +949,7 @@ class TestProbeApiModelsUserAgent:
 
         body = b'{"data":[]}'
         with patch(
-            "hermes_cli.models.urllib.request.urlopen",
+            "hermes_cli.models._urlopen_model_catalog_request",
             return_value=self._make_mock_response(body),
         ) as mock_urlopen:
             probe_api_models(
@@ -957,7 +957,7 @@ class TestProbeApiModelsUserAgent:
                 "https://generativelanguage.googleapis.com/v1beta/openai",
             )
 
-        req = mock_urlopen.call_args[0][0]
+        req = mock_urlopen.call_args.args[0]
         assert req.get_header("X-goog-api-client") == f"hermes-agent/{_HERMES_VERSION}"
 
     def test_probe_omits_gemini_client_context_for_other_providers(self):
@@ -965,10 +965,10 @@ class TestProbeApiModelsUserAgent:
 
         body = b'{"data":[]}'
         with patch(
-            "hermes_cli.models.urllib.request.urlopen",
+            "hermes_cli.models._urlopen_model_catalog_request",
             return_value=self._make_mock_response(body),
         ) as mock_urlopen:
             probe_api_models("provider-key", "https://api.example.com/v1")
 
-        req = mock_urlopen.call_args[0][0]
+        req = mock_urlopen.call_args.args[0]
         assert req.get_header("X-goog-api-client") is None
