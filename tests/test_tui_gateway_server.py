@@ -794,7 +794,12 @@ def test_load_enabled_toolsets_folds_project_into_focus_posture(monkeypatch):
 
     monkeypatch.setattr(cc, "coding_selection", lambda **_: ["coding", "figma"])
 
-    assert server._load_enabled_toolsets() == ["coding", "figma", "project"]
+    assert server._load_enabled_toolsets() == [
+        "browser_action",
+        "coding",
+        "figma",
+        "project",
+    ]
 
 
 def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):
@@ -816,10 +821,15 @@ def test_load_enabled_toolsets_rejects_disabled_mcp_env(monkeypatch, capsys):
         config_mod, "load_config", lambda: {"platform_toolsets": {"cli": ["memory"]}}
     )
 
-    # Sorted: ["kanban", "memory", "project"]. `kanban` is auto-recovered by
-    # _get_platform_tools (a non-configurable platform toolset in hermes-cli's
-    # universe); `project` is GUI-only, folded in by _load_enabled_toolsets.
-    assert server._load_enabled_toolsets() == ["kanban", "memory", "project"]
+    # `kanban` is auto-recovered by _get_platform_tools (a non-configurable
+    # platform toolset in hermes-cli's universe); `browser_action` and `project`
+    # are GUI-only and folded in by _load_enabled_toolsets.
+    assert server._load_enabled_toolsets() == [
+        "browser_action",
+        "kanban",
+        "memory",
+        "project",
+    ]
     err = capsys.readouterr().err
     assert "ignoring disabled MCP servers" in err
     assert "mcp-off" in err
@@ -840,7 +850,12 @@ def test_load_enabled_toolsets_falls_back_when_tui_env_invalid(monkeypatch, caps
         config_mod, "load_config", lambda: {"platform_toolsets": {"cli": ["memory"]}}
     )
 
-    assert server._load_enabled_toolsets() == ["kanban", "memory", "project"]
+    assert server._load_enabled_toolsets() == [
+        "browser_action",
+        "kanban",
+        "memory",
+        "project",
+    ]
     assert "using configured CLI toolsets" in capsys.readouterr().err
 
 
@@ -4891,6 +4906,310 @@ def test_session_steer_errors_when_agent_has_no_steer_method():
 
     assert "error" in resp, resp
     assert resp["error"]["code"] == 4010
+
+
+def test_browser_action_request_emits_validated_event(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        server, "_emit", lambda event_type, sid, payload: events.append((event_type, sid, payload))
+    )
+    server._sessions["sid"] = _session()
+    try:
+        resp = server.handle_request(
+            {
+                "id": "1",
+                "method": "browser.action.request",
+                "params": {
+                    "session_id": "sid",
+                    "request_id": "req-1",
+                    "action": {
+                        "type": "click",
+                        "target": {"selector": "#save"},
+                        "url": "https://docs.example/path?token=secret",
+                    },
+                },
+            }
+        )
+    finally:
+        session = server._sessions.pop("sid", None)
+
+    assert session is not None
+    assert resp["result"]["status"] == "requested"
+    assert resp["result"]["request_id"] == "req-1"
+    assert resp["result"]["action"]["url"] == "https://docs.example/"
+    assert resp["result"]["action"]["requiresApproval"] is True
+    assert session["browser_action_requests"]["req-1"]["status"] == "requested"
+    assert events == [
+        (
+            "browser.action.requested",
+            "sid",
+            {"request_id": "req-1", "action": resp["result"]["action"]},
+        )
+    ]
+
+
+def test_browser_action_request_rejects_restricted_and_unsupported_actions():
+    server._sessions["sid"] = _session()
+    try:
+        restricted = server.handle_request(
+            {
+                "id": "1",
+                "method": "browser.action.request",
+                "params": {
+                    "session_id": "sid",
+                    "action": {"type": "openUrl", "url": "https://bank.example/login"},
+                },
+            }
+        )
+        unsupported = server.handle_request(
+            {
+                "id": "2",
+                "method": "browser.action.request",
+                "params": {"session_id": "sid", "action": {"type": "submitForm"}},
+            }
+        )
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert restricted["error"]["message"] == "restricted_url"
+    assert unsupported["error"]["message"] == "unsupported_action"
+
+
+def test_browser_action_request_rejects_duplicate_and_caps_pending(monkeypatch):
+    monkeypatch.setattr(server.time, "time", lambda: 1000.0)
+    server._sessions["sid"] = _session(
+        browser_action_requests={
+            "existing": {"status": "requested", "created_at": 1000, "action": {"type": "scroll"}},
+            **{
+                f"req-{idx}": {"status": "requested", "created_at": 1000, "action": {"type": "scroll"}}
+                for idx in range(server._BROWSER_ACTION_MAX_PENDING - 1)
+            },
+        }
+    )
+    try:
+        duplicate = server.handle_request(
+            {
+                "id": "1",
+                "method": "browser.action.request",
+                "params": {
+                    "session_id": "sid",
+                    "request_id": "existing",
+                    "action": {"type": "scroll"},
+                },
+            }
+        )
+        capped = server.handle_request(
+            {
+                "id": "2",
+                "method": "browser.action.request",
+                "params": {
+                    "session_id": "sid",
+                    "request_id": "new-one",
+                    "action": {"type": "scroll"},
+                },
+            }
+        )
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert duplicate["error"]["message"] == "request_id already pending"
+    assert capped["error"]["code"] == 4290
+    assert capped["error"]["message"] == "too many pending browser action requests"
+
+
+def test_browser_action_result_expires_stale_pending_requests(monkeypatch):
+    monkeypatch.setattr(server.time, "time", lambda: 2000.0)
+    server._sessions["sid"] = _session(
+        browser_action_requests={
+            "old": {
+                "status": "requested",
+                "created_at": 2000.0 - server._BROWSER_ACTION_PENDING_TTL_SECONDS - 1,
+                "action": {"type": "scroll"},
+            }
+        }
+    )
+    try:
+        resp = server.handle_request(
+            {
+                "id": "1",
+                "method": "browser.action.result",
+                "params": {"request_id": "old", "result": {"ok": True, "actionType": "scroll"}},
+            }
+        )
+        session = server._sessions["sid"]
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert resp["error"]["message"] == "browser action request is expired"
+    assert session["browser_action_requests"]["old"]["status"] == "expired"
+    assert session["browser_action_results"]["old"] == {"ok": False, "reason": "expired"}
+
+
+def test_browser_action_result_records_denied_and_blocked_statuses(monkeypatch):
+    monkeypatch.setattr(server.time, "time", lambda: 1000.0)
+    server._sessions["sid"] = _session(
+        browser_action_requests={
+            "deny": {"status": "requested", "created_at": 1000, "action": {"type": "click"}},
+            "block": {"status": "requested", "created_at": 1000, "action": {"type": "openUrl"}},
+        }
+    )
+    try:
+        denied = server.handle_request(
+            {
+                "id": "1",
+                "method": "browser.action.result",
+                "params": {"request_id": "deny", "result": {"ok": False, "reason": "denied_by_user"}},
+            }
+        )
+        blocked = server.handle_request(
+            {
+                "id": "2",
+                "method": "browser.action.result",
+                "params": {"request_id": "block", "result": {"ok": False, "reason": "restricted_url"}},
+            }
+        )
+        session = server._sessions["sid"]
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert denied["result"]["ok"] is True
+    assert blocked["result"]["ok"] is True
+    assert session["browser_action_requests"]["deny"]["status"] == "denied"
+    assert session["browser_action_requests"]["block"]["status"] == "blocked"
+
+
+def test_browser_action_result_records_ack_without_echoing_data_url(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        server, "_emit", lambda event_type, sid, payload: events.append((event_type, sid, payload))
+    )
+    server._sessions["sid"] = _session(
+        browser_action_requests={
+            "req-1": {"status": "requested", "action": {"type": "screenshot"}}
+        }
+    )
+    try:
+        resp = server.handle_request(
+            {
+                "id": "1",
+                "method": "browser.action.result",
+                "params": {
+                    "request_id": "req-1",
+                    "result": {
+                        "ok": True,
+                        "actionType": "screenshot",
+                        "mimeType": "image/png",
+                        "dataUrl": "data:image/png;base64,SECRET_PIXELS",
+                    },
+                },
+            }
+        )
+        session = server._sessions["sid"]
+    finally:
+        server._sessions.pop("sid", None)
+
+    assert session is not None
+    assert resp["result"]["ok"] is True
+    assert resp["result"]["result"] == {
+        "ok": True,
+        "actionType": "screenshot",
+        "mimeType": "image/png",
+        "hasDataUrl": True,
+    }
+    assert "dataUrl" not in json.dumps(resp)
+    assert session["browser_action_requests"]["req-1"]["status"] == "completed"
+    assert session["browser_action_results"]["req-1"]["hasDataUrl"] is True
+    assert events == [
+        (
+            "browser.action.result",
+            "sid",
+            {"request_id": "req-1", "result": resp["result"]["result"]},
+        )
+    ]
+
+
+def test_browser_action_tool_callback_requests_and_waits_for_sanitized_result(monkeypatch):
+    events = []
+    monkeypatch.setattr(
+        server, "_emit", lambda event_type, sid, payload: events.append((event_type, sid, payload))
+    )
+    monkeypatch.setattr(server.time, "sleep", lambda _seconds: None)
+    server._sessions["sid"] = _session()
+
+    def complete_result():
+        deadline = time.time() + 1
+        while time.time() < deadline:
+            if "req-tool" in server._sessions["sid"].get("browser_action_requests", {}):
+                server.handle_request(
+                    {
+                        "id": "result",
+                        "method": "browser.action.result",
+                        "params": {
+                            "session_id": "sid",
+                            "request_id": "req-tool",
+                            "result": {
+                                "ok": True,
+                                "actionType": "screenshot",
+                                "mimeType": "image/png",
+                                "dataUrl": "data:image/png;base64,SECRET_PIXELS",
+                            },
+                        },
+                    }
+                )
+                return
+
+    thread = threading.Thread(target=complete_result)
+    try:
+        thread.start()
+        raw = server._browser_action_request_tool_callback(
+            "sid",
+            action={"type": "screenshot", "requestId": "req-tool"},
+            wait_for_result=True,
+            timeout=1,
+        )
+        thread.join(timeout=1)
+        session = server._sessions["sid"]
+    finally:
+        server._sessions.pop("sid", None)
+
+    payload = json.loads(raw)
+    assert payload == {
+        "ok": True,
+        "status": "completed",
+        "request_id": "req-tool",
+        "result": {
+            "ok": True,
+            "actionType": "screenshot",
+            "mimeType": "image/png",
+            "hasDataUrl": True,
+        },
+    }
+    assert "dataUrl" not in raw
+    assert session["browser_action_requests"]["req-tool"]["status"] == "completed"
+    assert events[0][0] == "browser.action.requested"
+    assert events[-1][0] == "browser.action.result"
+
+
+def test_browser_action_request_tool_uses_injected_callback():
+    from tools.browser_action_tool import browser_action_request
+
+    seen = {}
+
+    def callback(**kwargs):
+        seen.update(kwargs)
+        return json.dumps({"ok": True, "status": "requested", "request_id": "tool-1"})
+
+    raw = browser_action_request(
+        action_type="scroll",
+        direction="down",
+        request_id="tool-1",
+        wait_for_result=False,
+        callback=callback,
+    )
+
+    assert json.loads(raw) == {"ok": True, "status": "requested", "request_id": "tool-1"}
+    assert seen["action"] == {"type": "scroll", "direction": "down", "requestId": "tool-1"}
+    assert seen["wait_for_result"] is False
 
 
 def test_session_info_includes_mcp_servers(monkeypatch):
