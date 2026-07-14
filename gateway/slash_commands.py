@@ -2646,7 +2646,12 @@ class GatewaySlashCommandsMixin:
             /reasoning show|on               Show model reasoning in responses
             /reasoning hide|off              Hide model reasoning from responses
         """
-        from gateway.run import _hermes_home, _platform_config_key
+        from gateway.run import (
+            _hermes_home,
+            _load_gateway_config,
+            _platform_config_key,
+            _resolve_gateway_display_bool,
+        )
         import yaml
 
         raw_args = event.get_command_args().strip()
@@ -2657,11 +2662,26 @@ class GatewaySlashCommandsMixin:
         # reads — same fix as /model (#30479).
         _reasoning_source = await asyncio.to_thread(self._normalize_source_for_session_key, event.source)
         session_key = self._session_key_for_source(_reasoning_source)
-        self._show_reasoning = self._load_show_reasoning()
+        platform_key = _platform_config_key(event.source.platform)
         self._reasoning_config = self._resolve_session_reasoning_config(
             source=event.source,
             session_key=session_key,
         )
+        try:
+            show_reasoning = _resolve_gateway_display_bool(
+                _load_gateway_config(),
+                platform_key,
+                "show_reasoning",
+                default=bool(getattr(self, "_show_reasoning", False)),
+                platform=event.source.platform,
+                require_platform_override_for={Platform.MATTERMOST},
+            )
+        except Exception:
+            show_reasoning = (
+                False
+                if event.source.platform == Platform.MATTERMOST
+                else bool(getattr(self, "_show_reasoning", False))
+            )
 
         def _save_config_key(key_path: str, value):
             """Save a dot-separated key to config.yaml."""
@@ -2694,7 +2714,7 @@ class GatewaySlashCommandsMixin:
                 level = rc.get("effort", "medium")
             display_state = (
                 t("gateway.reasoning.display_on")
-                if self._show_reasoning
+                if show_reasoning
                 else t("gateway.reasoning.display_off")
             )
             has_session_override = session_key in (getattr(self, "_session_reasoning_overrides", {}) or {})
@@ -2711,14 +2731,11 @@ class GatewaySlashCommandsMixin:
             )
 
         # Display toggle (per-platform)
-        platform_key = _platform_config_key(event.source.platform)
         if args in {"show", "on"}:
-            self._show_reasoning = True
             _save_config_key(f"display.platforms.{platform_key}.show_reasoning", True)
             return t("gateway.reasoning.display_set_on", platform=platform_key)
 
         if args in {"hide", "off"}:
-            self._show_reasoning = False
             _save_config_key(f"display.platforms.{platform_key}.show_reasoning", False)
             return t("gateway.reasoning.display_set_off", platform=platform_key)
 
