@@ -1003,15 +1003,17 @@ def _classify_by_status(
                 should_fallback=True,
                 error_context=ctx,
             )
-        # A bare usage/quota exhaustion with no reset evidence is also a hard
-        # wall. Keep explicit rate-limit vocabulary ("rate limit exceeded",
-        # "too many requests", RPM/TPM) on the normal transient path.
-        has_usage_limit = any(p in error_msg for p in _USAGE_LIMIT_PATTERNS)
-        has_rate_limit = any(p in error_msg for p in _RATE_LIMIT_PATTERNS)
+        # A structured Codex ``usage_limit_reached`` is a confirmed account
+        # wall. Bare words such as "quota" are not: Gemini/Vertex use them for
+        # ordinary RESOURCE_EXHAUSTED throttles, so ambiguous text stays on the
+        # retryable rate-limit path unless billing vocabulary matched above.
         has_transient_signal = any(
             p in error_msg for p in _USAGE_LIMIT_TRANSIENT_SIGNALS
         )
-        if has_usage_limit and not has_rate_limit and not has_transient_signal:
+        if (
+            error_code.lower() == "usage_limit_reached"
+            and not has_transient_signal
+        ):
             return result_fn(
                 FailoverReason.billing,
                 retryable=False,
@@ -1307,6 +1309,21 @@ def _classify_by_error_code(
             should_rotate_credential=True,
         )
 
+    if code_lower == "usage_limit_reached":
+        if any(p in error_msg for p in _USAGE_LIMIT_TRANSIENT_SIGNALS):
+            return result_fn(
+                FailoverReason.rate_limit,
+                retryable=True,
+                should_rotate_credential=True,
+                should_fallback=True,
+            )
+        return result_fn(
+            FailoverReason.billing,
+            retryable=False,
+            should_rotate_credential=True,
+            should_fallback=True,
+        )
+
     if code_lower in {
         "insufficient_quota",
         "billing_not_active",
@@ -1381,27 +1398,6 @@ def _classify_by_message(
             retryable=True,
         )
 
-    # Usage-limit patterns need the same disambiguation as 402: some providers
-    # surface "usage limit" errors without an HTTP status code.  A transient
-    # signal ("try again", "resets at", …) means it's a periodic quota, not
-    # billing exhaustion.
-    has_usage_limit = any(p in error_msg for p in _USAGE_LIMIT_PATTERNS)
-    if has_usage_limit:
-        has_transient_signal = any(p in error_msg for p in _USAGE_LIMIT_TRANSIENT_SIGNALS)
-        if has_transient_signal:
-            return result_fn(
-                FailoverReason.rate_limit,
-                retryable=True,
-                should_rotate_credential=True,
-                should_fallback=True,
-            )
-        return result_fn(
-            FailoverReason.billing,
-            retryable=False,
-            should_rotate_credential=True,
-            should_fallback=True,
-        )
-
     # Overloaded / server-busy patterns — must come BEFORE the rate_limit and
     # billing checks so that a message-only "overloaded" (no 503/529 status,
     # e.g. some Anthropic-compatible proxies) classifies as a transient
@@ -1418,6 +1414,18 @@ def _classify_by_message(
         return result_fn(
             FailoverReason.billing,
             retryable=False,
+            should_rotate_credential=True,
+            should_fallback=True,
+        )
+
+    # Unstructured usage/quota wording is ambiguous. Gemini/Vertex use bare
+    # "quota" text for ordinary transient RESOURCE_EXHAUSTED responses, so
+    # only structured ``usage_limit_reached`` (handled above) or explicit
+    # billing vocabulary may become a hard wall.
+    if any(p in error_msg for p in _USAGE_LIMIT_PATTERNS):
+        return result_fn(
+            FailoverReason.rate_limit,
+            retryable=True,
             should_rotate_credential=True,
             should_fallback=True,
         )

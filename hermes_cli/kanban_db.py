@@ -6917,11 +6917,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 conn, tid,
                 error=error_text,
                 outcome="crashed",
-                failure_limit=(
-                    1
-                    if (protocol_violation or is_systemic)
-                    else None
-                ),
+                failure_limit=1 if (protocol_violation or is_systemic) else None,
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer},

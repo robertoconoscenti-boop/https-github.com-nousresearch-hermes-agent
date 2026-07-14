@@ -329,16 +329,38 @@ class TestClassifyApiError:
         e = MockAPIError(
             "HTTP 429: The usage limit has been reached",
             status_code=429,
+            body={
+                "error": {
+                    "message": "The usage limit has been reached",
+                    "type": "usage_limit_reached",
+                }
+            },
         )
         result = classify_api_error(e)
         assert result.reason == FailoverReason.billing
         assert result.retryable is False
 
-    def test_429_bare_quota_without_reset_classified_as_billing(self):
+    def test_429_bare_quota_without_reset_stays_rate_limit(self):
         e = MockAPIError("Quota exceeded", status_code=429)
         result = classify_api_error(e)
-        assert result.reason == FailoverReason.billing
-        assert result.retryable is False
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+
+    def test_429_gemini_resource_exhausted_stays_rate_limit(self):
+        e = MockAPIError(
+            "Resource has been exhausted (e.g. check quota).",
+            status_code=429,
+            body={
+                "error": {
+                    "code": 429,
+                    "message": "Resource has been exhausted (e.g. check quota).",
+                    "status": "RESOURCE_EXHAUSTED",
+                }
+            },
+        )
+        result = classify_api_error(e, provider="gemini")
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
 
     def test_429_usage_limit_with_reset_stays_rate_limit(self):
         """A time-windowed usage limit ('resets at ...') is transient — it WILL
@@ -1172,13 +1194,43 @@ class TestClassifyApiError:
         assert result.should_rotate_credential is True
         assert result.should_fallback is True
 
-    def test_message_usage_limit_no_retry_signal_is_billing(self):
-        """'usage limit' with no transient signal and no status code → billing."""
+    def test_message_usage_limit_no_structured_code_stays_rate_limit(self):
+        """Ambiguous status-less usage text must not become hard billing."""
         e = Exception("usage limit reached")
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+        assert result.should_rotate_credential is True
+
+    def test_message_structured_usage_limit_reached_is_billing(self):
+        e = MockAPIError(
+            "The usage limit has been reached",
+            body={
+                "error": {
+                    "message": "The usage limit has been reached",
+                    "type": "usage_limit_reached",
+                }
+            },
+        )
         result = classify_api_error(e)
         assert result.reason == FailoverReason.billing
         assert result.retryable is False
-        assert result.should_rotate_credential is True
+
+    def test_message_structured_usage_limit_with_reset_stays_rate_limit(self):
+        e = MockAPIError(
+            "The usage limit has been reached and resets in 24 hours",
+            body={
+                "error": {
+                    "message": (
+                        "The usage limit has been reached and resets in 24 hours"
+                    ),
+                    "type": "usage_limit_reached",
+                }
+            },
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
 
     def test_message_quota_with_reset_window_is_rate_limit(self):
         """'quota' + 'resets at' with no status code → rate_limit."""

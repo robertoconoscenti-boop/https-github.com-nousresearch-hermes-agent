@@ -228,6 +228,26 @@ def test_kanban_billing_failure_preserves_error_and_uses_sentinel(monkeypatch):
     assert calls == [("t_billing", "host:worker", provider_error)]
 
 
+def test_kanban_rate_limit_failure_uses_sentinel_without_persisting(monkeypatch):
+    import cli as cli_mod
+    from hermes_cli import kanban_db as kb
+
+    calls = []
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_rate_limit")
+    monkeypatch.setattr(
+        kb,
+        "record_kanban_worker_failure_error",
+        lambda *args: calls.append(args) or True,
+    )
+
+    exit_code = cli_mod._single_query_failure_exit_code(
+        {"failed": True, "failure_reason": "rate_limit", "error": "HTTP 429"}
+    )
+
+    assert exit_code == kb.KANBAN_RATE_LIMIT_EXIT_CODE
+    assert calls == []
+
+
 def test_quiet_single_query_main_finalizes_while_preserving_exit_code(monkeypatch):
     calls = []
 
