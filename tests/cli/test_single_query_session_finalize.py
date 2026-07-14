@@ -248,6 +248,59 @@ def test_kanban_rate_limit_failure_uses_sentinel_without_persisting(monkeypatch)
     assert calls == []
 
 
+def test_goal_mode_midloop_billing_failure_reaches_sentinel(tmp_path, monkeypatch):
+    import cli as cli_mod
+    from hermes_cli import goals
+    from hermes_cli import kanban_db as kb
+
+    db_path = tmp_path / "kanban.db"
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db_path))
+    claim_lock = "host:goal-worker"
+    provider_error = "HTTP 429: Insufficient balance. Please recharge."
+
+    with kb.connect() as conn:
+        task_id = kb.create_task(conn, title="finish the goal", assignee="a")
+        conn.execute("UPDATE tasks SET status='ready' WHERE id=?", (task_id,))
+        conn.commit()
+        assert kb.claim_task(conn, task_id, claimer=claim_lock) is not None
+
+    monkeypatch.setenv("HERMES_KANBAN_TASK", task_id)
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", claim_lock)
+    monkeypatch.setattr(
+        goals,
+        "judge_goal",
+        lambda *_args, **_kwargs: ("continue", "not done", False, False),
+    )
+
+    failure = {
+        "failed": True,
+        "failure_reason": "billing",
+        "error": provider_error,
+        "final_response": "Billing or credits exhausted",
+    }
+    calls = []
+    fake_cli = SimpleNamespace(
+        session_id="goal-session",
+        conversation_history=[],
+        agent=SimpleNamespace(
+            session_id="goal-session",
+            run_conversation=lambda **kwargs: calls.append(kwargs) or failure,
+        ),
+    )
+
+    returned = cli_mod._run_kanban_goal_loop_q(fake_cli, "starting work")
+    assert returned is failure
+    assert len(calls) == 1
+    assert cli_mod._single_query_failure_exit_code(returned) == (
+        kb.KANBAN_BILLING_BLOCKER_EXIT_CODE
+    )
+
+    with kb.connect() as conn:
+        task = kb.get_task(conn, task_id)
+        assert task.status == "running"
+        assert task.last_failure_error == provider_error
+
+
 def test_quiet_single_query_main_finalizes_while_preserving_exit_code(monkeypatch):
     calls = []
 

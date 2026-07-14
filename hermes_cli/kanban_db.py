@@ -247,7 +247,7 @@ KANBAN_RATE_LIMIT_EXIT_CODE = 75
 KANBAN_BILLING_BLOCKER_EXIT_CODE = 77
 
 
-def kanban_worker_exit_code_for_failure(failure_reason: "Optional[str]") -> int:
+def kanban_worker_exit_code_for_failure(failure_reason: Optional[str]) -> int:
     """Map a run's classified ``failure_reason`` to a kanban worker exit code.
 
     Centralises the worker-side exit-code contract so it can be unit-tested
@@ -271,7 +271,7 @@ def kanban_worker_exit_code_for_failure(failure_reason: "Optional[str]") -> int:
 def record_kanban_worker_failure_error(
     task_id: str,
     claim_lock: str,
-    error: "Optional[str]",
+    error: Optional[str],
 ) -> bool:
     """Preserve a terminal worker error for dispatcher-side crash handling.
 
@@ -6041,7 +6041,7 @@ class DispatchResult:
     telemetry / dashboards can show "this profile is busy" vs
     "task is genuinely stuck"."""
     crashed: list[str] = field(default_factory=list)
-    """Task ids reclaimed because their worker PID disappeared."""
+    """Task ids whose worker exited as a crash or hard billing block."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by failure handling or a hard billing wall."""
     timed_out: list[str] = field(default_factory=list)

@@ -15732,7 +15732,9 @@ def _single_query_failure_exit_code(result: object) -> int:
         return 1
 
 
-def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
+def _run_kanban_goal_loop_q(
+    cli: "HermesCLI", first_response: str,
+) -> "dict | None":
     """Drive a kanban goal_mode worker through the Ralph-style goal loop.
 
     Called from the quiet single-query path AFTER the worker's first turn,
@@ -15773,8 +15775,14 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
 
     max_turns = task.goal_max_turns or _DEF_TURNS
 
+    terminal_failure: dict | None = None
+
+    class _GoalTurnFailed(RuntimeError):
+        """Stop the goal loop so the CLI can emit the worker sentinel."""
+
     def _run_turn(prompt: str) -> str:
-        result = cli.agent.run_conversation(
+        nonlocal terminal_failure
+        turn_result = cli.agent.run_conversation(
             user_message=prompt,
             conversation_history=cli.conversation_history,
         )
@@ -15784,9 +15792,18 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
             and cli.agent.session_id != cli.session_id
         ):
             cli.session_id = cli.agent.session_id
-        resp = result.get("final_response", "") if isinstance(result, dict) else str(result)
+        resp = (
+            turn_result.get("final_response", "")
+            if isinstance(turn_result, dict)
+            else str(turn_result)
+        )
         if resp:
             print(resp)
+        if isinstance(turn_result, dict) and turn_result.get("failed"):
+            terminal_failure = turn_result
+            raise _GoalTurnFailed(
+                str(turn_result.get("failure_reason") or "provider failure")
+            )
         return resp or ""
 
     def _task_status() -> "str | None":
@@ -15820,6 +15837,7 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
         first_response=first_response or "",
         log=lambda m: logger.info("%s", m),
     )
+    return terminal_failure
 
 
 def main(
@@ -16266,9 +16284,19 @@ def main(
                         # out (→ sticky block). Gated on the env vars the
                         # dispatcher sets in `_default_spawn`; a no-op for every
                         # normal worker and every non-kanban `-q` run.
-                        if os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1":
+                        if (
+                            os.environ.get("HERMES_KANBAN_GOAL_MODE") == "1"
+                            and not (
+                                isinstance(result, dict)
+                                and result.get("failed")
+                            )
+                        ):
                             try:
-                                _run_kanban_goal_loop_q(cli, response)
+                                _goal_failure = _run_kanban_goal_loop_q(
+                                    cli, response
+                                )
+                                if _goal_failure is not None:
+                                    result = _goal_failure
                             except Exception as _goal_exc:
                                 logger.debug("kanban goal loop failed: %s", _goal_exc)
 
