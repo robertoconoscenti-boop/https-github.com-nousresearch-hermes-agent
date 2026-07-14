@@ -7,6 +7,7 @@ from agent.title_generator import (
     generate_title,
     auto_title_session,
     maybe_auto_title,
+    provisional_title_from_message,
     _title_language,
 )
 
@@ -211,6 +212,30 @@ class TestGenerateTitle:
         assert len(user_content) < 1100  # 500 + 500 + formatting
 
 
+class TestProvisionalTitle:
+    """Unit tests for immediate local titles."""
+
+    def test_uses_first_meaningful_line(self):
+        title = provisional_title_from_message(
+            "\n\nQuestion: fix the broken import\nmore detail"
+        )
+        assert title == "fix the broken import"
+
+    def test_strips_common_wrapping(self):
+        title = provisional_title_from_message('  "`Debug this auth failure`"  ')
+        assert title == "Debug this auth failure"
+
+    def test_truncates_at_word_boundary(self):
+        title = provisional_title_from_message(
+            "Investigate the websocket reconnect loop after compression rotates sessions",
+            max_length=42,
+        )
+        assert title == "Investigate the websocket reconnect loop..."
+
+    def test_empty_message_returns_none(self):
+        assert provisional_title_from_message(" \n\t") is None
+
+
 class TestAutoTitleSession:
     """Tests for auto_title_session() — the sync worker function."""
 
@@ -255,6 +280,34 @@ class TestAutoTitleSession:
         with patch("agent.title_generator.generate_title", return_value=None):
             auto_title_session(db, "sess-1", "hi", "hello")
             db.set_session_title.assert_not_called()
+
+    def test_replaces_matching_provisional_title(self):
+        db = MagicMock()
+        db.get_session_title.side_effect = ["fix import", "fix import"]
+
+        with patch("agent.title_generator.generate_title", return_value="Debugging Imports"):
+            auto_title_session(
+                db,
+                "sess-1",
+                "fix import",
+                "hello",
+                provisional_title="fix import",
+            )
+        db.set_session_title.assert_called_once_with("sess-1", "Debugging Imports")
+
+    def test_preserves_manual_rename_after_generation(self):
+        db = MagicMock()
+        db.get_session_title.side_effect = ["fix import", "Manual Rename"]
+
+        with patch("agent.title_generator.generate_title", return_value="Debugging Imports"):
+            auto_title_session(
+                db,
+                "sess-1",
+                "fix import",
+                "hello",
+                provisional_title="fix import",
+            )
+        db.set_session_title.assert_not_called()
 
 
 class TestMaybeAutoTitle:
@@ -301,6 +354,7 @@ class TestMaybeAutoTitle:
                 failure_callback=None,
                 main_runtime=None,
                 title_callback=None,
+                provisional_title="hello",
             )
 
     def test_forwards_failure_callback_to_worker(self):
@@ -327,7 +381,33 @@ class TestMaybeAutoTitle:
                 failure_callback=_cb,
                 main_runtime=None,
                 title_callback=None,
+                provisional_title="hello",
             )
+
+    def test_sets_provisional_title_before_background_generation(self):
+        db = MagicMock()
+        db.get_session_title.return_value = None
+        seen = []
+        history = [
+            {"role": "user", "content": "fix zed titles"},
+            {"role": "assistant", "content": "hi there"},
+        ]
+
+        with patch("agent.title_generator.auto_title_session") as mock_auto:
+            maybe_auto_title(
+                db,
+                "sess-1",
+                "fix zed titles",
+                "hi there",
+                history,
+                title_callback=seen.append,
+            )
+            import time
+            time.sleep(0.3)
+
+        db.set_session_title.assert_called_once_with("sess-1", "fix zed titles")
+        assert seen == ["fix zed titles"]
+        assert mock_auto.call_args.kwargs["provisional_title"] == "fix zed titles"
 
     def test_skips_if_no_response(self):
         db = MagicMock()

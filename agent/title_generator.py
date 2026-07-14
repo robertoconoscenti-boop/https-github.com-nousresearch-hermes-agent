@@ -5,6 +5,7 @@ adds latency to the user-facing reply.
 """
 
 import logging
+import re
 import threading
 from typing import Callable, Optional
 
@@ -32,6 +33,37 @@ _TITLE_PROMPT_PINNED_LANGUAGE = (
     "Write the title in {language}. "
     "Return ONLY the title text, nothing else. No quotes, no punctuation at the end, no prefixes."
 )
+
+
+def provisional_title_from_message(message: str, max_length: int = 80) -> Optional[str]:
+    """Derive an immediate, local title from the first user message."""
+    if not message:
+        return None
+
+    # Prefer the first meaningful line, stripping common chat/prompt prefixes.
+    for line in str(message).splitlines():
+        candidate = re.sub(r"\s+", " ", line).strip()
+        if not candidate:
+            continue
+        candidate = re.sub(
+            r"^(user|human|prompt|question)\s*:\s*",
+            "",
+            candidate,
+            flags=re.I,
+        )
+        candidate = candidate.strip("`\"'[](){} ")
+        if candidate:
+            break
+    else:
+        return None
+
+    if len(candidate) <= max_length:
+        return candidate
+
+    shortened = candidate[:max_length].rstrip()
+    if " " in shortened and len(candidate) > max_length:
+        shortened = shortened.rsplit(" ", 1)[0].rstrip()
+    return (shortened or candidate[:max_length]).rstrip(" .,;:!?") + "..."
 
 
 def _title_language() -> str:
@@ -125,13 +157,14 @@ def auto_title_session(
     failure_callback: Optional[FailureCallback] = None,
     main_runtime: dict = None,
     title_callback: Optional[TitleCallback] = None,
+    provisional_title: Optional[str] = None,
 ) -> None:
     """Generate and set a session title if one doesn't already exist.
 
     Called in a background thread after the first exchange completes.
     Silently skips if:
     - session_db is None
-    - session already has a title (user-set or previously auto-generated)
+    - session already has a non-provisional title (user-set or previously auto-generated)
     - title generation fails
     """
     if not session_db or not session_id:
@@ -140,7 +173,7 @@ def auto_title_session(
     # Check if title already exists (user may have set one via /title before first response)
     try:
         existing = session_db.get_session_title(session_id)
-        if existing:
+        if existing and existing != provisional_title:
             return
     except Exception:
         return
@@ -152,6 +185,9 @@ def auto_title_session(
         return
 
     try:
+        existing = session_db.get_session_title(session_id)
+        if existing and existing != provisional_title:
+            return
         session_db.set_session_title(session_id, title)
         logger.debug("Auto-generated session title: %s", title)
         if title_callback is not None:
@@ -190,6 +226,21 @@ def maybe_auto_title(
     if user_msg_count > 2:
         return
 
+    provisional_title = None
+    try:
+        if not session_db.get_session_title(session_id):
+            provisional_title = provisional_title_from_message(user_message)
+            if provisional_title:
+                session_db.set_session_title(session_id, provisional_title)
+                if title_callback is not None:
+                    try:
+                        title_callback(provisional_title)
+                    except Exception:
+                        logger.debug("Provisional title callback failed", exc_info=True)
+    except Exception:
+        logger.debug("Could not set provisional session title", exc_info=True)
+        provisional_title = None
+
     thread = threading.Thread(
         target=auto_title_session,
         args=(session_db, session_id, user_message, assistant_response),
@@ -197,6 +248,7 @@ def maybe_auto_title(
             "failure_callback": failure_callback,
             "main_runtime": main_runtime,
             "title_callback": title_callback,
+            "provisional_title": provisional_title,
         },
         daemon=True,
         name="auto-title",
