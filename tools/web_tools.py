@@ -474,17 +474,23 @@ def _extract_meta_content(document: str, *, name: str = "", prop: str = "") -> s
     if not document:
         return ""
     attr_name = "property" if prop else "name"
-    attr_value = prop or name
+    attr_value = (prop or name).strip()
     if not attr_value:
         return ""
-    patterns = [
-        rf"<meta[^>]+{attr_name}=[\"']{re.escape(attr_value)}[\"'][^>]+content=[\"']([^\"']*)[\"']",
-        rf"<meta[^>]+content=[\"']([^\"']*)[\"'][^>]+{attr_name}=[\"']{re.escape(attr_value)}[\"']",
-    ]
-    for pattern in patterns:
-        match = re.search(pattern, document, re.IGNORECASE)
-        if match:
-            return html.unescape(match.group(1)).strip()
+
+    def _meta_attr(tag: str, attr: str) -> str:
+        match = re.search(rf"{attr}\s*=\s*([\"'])(.*?)\1", tag, re.IGNORECASE)
+        if not match:
+            return ""
+        return html.unescape(match.group(2)).strip()
+
+    for match in re.finditer(r"<meta\b[^>]*>", document, re.IGNORECASE):
+        tag = match.group(0)
+        if _meta_attr(tag, attr_name).lower() != attr_value.lower():
+            continue
+        content = _meta_attr(tag, "content")
+        if content:
+            return content
     return ""
 
 
@@ -704,7 +710,7 @@ def _extract_x_status_result(url: str) -> Optional[Dict[str, Any]]:
     document, _content_type, final_url = _direct_fetch_text(url)
 
     full_text = ""
-    text_match = re.search(r'"full_text":"((?:\.|[^"\])*)"', document)
+    text_match = re.search(r'"full_text":"((?:\\.|[^"\\])*)"', document)
     if text_match:
         try:
             full_text = bytes(text_match.group(1), "utf-8").decode("unicode_escape")
