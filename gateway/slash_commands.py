@@ -1574,6 +1574,7 @@ class GatewaySlashCommandsMixin:
                                     api_key=result.api_key,
                                     base_url=result.base_url,
                                     api_mode=result.api_mode,
+                                    default_headers=result.default_headers,
                                 )
                             except Exception as exc:
                                 # The in-place swap rolled the agent back to the
@@ -1626,6 +1627,7 @@ class GatewaySlashCommandsMixin:
                             "api_key": result.api_key,
                             "base_url": result.base_url,
                             "api_mode": result.api_mode,
+                            "default_headers": result.default_headers,
                         }
 
                         # Write-through the non-secret parts to the session
@@ -1821,6 +1823,7 @@ class GatewaySlashCommandsMixin:
                         api_key=result.api_key,
                         base_url=result.base_url,
                         api_mode=result.api_mode,
+                        default_headers=result.default_headers,
                     )
                 except Exception as exc:
                     # In-place swap rolled the agent back to the OLD working
@@ -1874,6 +1877,7 @@ class GatewaySlashCommandsMixin:
                 "api_key": result.api_key,
                 "base_url": result.base_url,
                 "api_mode": result.api_mode,
+                "default_headers": result.default_headers,
             }
 
             # Write-through the non-secret parts (model/provider/base_url) to
