@@ -694,6 +694,7 @@ class ProcessRegistry:
         session_key: str = "",
         env_vars: dict = None,
         use_pty: bool = False,
+        notify_on_complete: bool = False,
     ) -> ProcessSession:
         """
         Spawn a background process locally.
@@ -712,6 +713,7 @@ class ProcessRegistry:
             session_key=session_key,
             cwd=_resolve_safe_cwd(cwd or os.getcwd()),
             started_at=time.time(),
+            notify_on_complete=notify_on_complete,
         )
 
         if use_pty:
@@ -833,6 +835,7 @@ class ProcessRegistry:
         task_id: str = "",
         session_key: str = "",
         timeout: int = 10,
+        notify_on_complete: bool = False,
     ) -> ProcessSession:
         """
         Spawn a background process through a non-local environment backend.
@@ -854,6 +857,7 @@ class ProcessRegistry:
             started_at=time.time(),
             env_ref=env,
             pid_scope="sandbox",
+            notify_on_complete=notify_on_complete,
         )
 
         # Run the command in the sandbox with output capture
@@ -1160,7 +1164,7 @@ class ProcessRegistry:
         return session_id in self._completion_consumed or session_id in self._poll_observed
 
     def drain_notifications(
-        self, session_key: str = "", owns_event=None,
+        self, session_key: str = "", owns_event=None, event_filter=None,
     ) -> "list[tuple[dict, str]]":
         """Pop all pending notification events and return formatted pairs.
 
@@ -1183,6 +1187,10 @@ class ProcessRegistry:
 
         With neither set, all events are consumed (legacy single-session
         behavior, backward compatible).
+
+        ``event_filter(evt) -> bool`` is a transport-level positive ownership
+        check applied to every notification type. Non-matching events are
+        re-queued so another transport/session can claim them.
         """
         results: "list[tuple[dict, str]]" = []
         requeue: "list[dict]" = []
@@ -1192,6 +1200,14 @@ class ProcessRegistry:
             except Exception:
                 break
             _evt_sid = evt.get("session_id", "")
+            if event_filter is not None:
+                try:
+                    accepted = bool(event_filter(evt))
+                except Exception:
+                    accepted = False
+                if not accepted:
+                    requeue.append(evt)
+                    continue
             if evt.get("type") == "completion" and self._drain_should_skip(_evt_sid):
                 continue
             # Filter async-delegation events so they are not delivered to the
