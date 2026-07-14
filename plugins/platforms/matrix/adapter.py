@@ -204,6 +204,26 @@ def _normalize_matrix_bang_command(text: str) -> str:
     return f"/{resolved}{match.group(2) or ''}"
 
 
+def _strip_matrix_reply_fallback(body: str, relates_to: dict) -> str:
+    """Remove Matrix plaintext reply fallback quoting from a message body."""
+    in_reply_to = relates_to.get("m.in_reply_to", {})
+    if not in_reply_to or not body.startswith("> "):
+        return body
+    lines = body.split("\n")
+    stripped = []
+    past_fallback = False
+    for line in lines:
+        if not past_fallback:
+            if line.startswith("> ") or line == ">":
+                continue
+            if line == "":
+                past_fallback = True
+                continue
+            past_fallback = True
+        stripped.append(line)
+    return "\n".join(stripped) if stripped else body
+
+
 class _MatrixHtmlSanitizer(HTMLParser):
     """Allowlist sanitizer for Matrix-compatible formatted HTML."""
 
@@ -2626,6 +2646,10 @@ class MatrixAdapter(BasePlatformAdapter):
             mentions_block.get("user_ids") if isinstance(mentions_block, dict) else None
         )
         is_mentioned = self._is_bot_mentioned(body, formatted_body, mention_user_ids)
+        command_body = _normalize_matrix_bang_command(
+            _strip_matrix_reply_fallback(body, relates_to)
+        )
+        is_command = command_body.startswith("/")
 
         # Require-mention gating.
         if not is_dm:
@@ -2643,7 +2667,6 @@ class MatrixAdapter(BasePlatformAdapter):
 
             is_free_room = room_id in self._free_rooms
             in_bot_thread = bool(thread_id and thread_id in self._threads)
-            is_command = body.startswith("/")
             if self._require_mention and not is_free_room and not in_bot_thread:
                 if not is_mentioned and not is_command:
                     logger.debug(
@@ -2682,7 +2705,7 @@ class MatrixAdapter(BasePlatformAdapter):
         # preserved above; synthetic thread roots are policy-driven.
         if not thread_id:
             if is_dm:
-                if self._dm_auto_thread:
+                if self._dm_auto_thread and not is_command:
                     thread_id = event_id
                     self._threads.mark(thread_id)
             elif self._matrix_session_scope == "room":
@@ -2748,21 +2771,7 @@ class MatrixAdapter(BasePlatformAdapter):
         if in_reply_to:
             reply_to = in_reply_to.get("event_id")
 
-        # Strip reply fallback from body.
-        if reply_to and body.startswith("> "):
-            lines = body.split("\n")
-            stripped = []
-            past_fallback = False
-            for line in lines:
-                if not past_fallback:
-                    if line.startswith("> ") or line == ">":
-                        continue
-                    if line == "":
-                        past_fallback = True
-                        continue
-                    past_fallback = True
-                stripped.append(line)
-            body = "\n".join(stripped) if stripped else body
+        body = _strip_matrix_reply_fallback(body, relates_to)
 
         # Re-run bang normalization after reply-fallback stripping so a quoted
         # reply whose actual content is a bang command (e.g. ``> quoted\n\n!model``)
