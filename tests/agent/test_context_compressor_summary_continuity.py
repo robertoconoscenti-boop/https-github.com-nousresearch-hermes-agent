@@ -234,12 +234,19 @@ def test_restart_handoff_fallback_preserves_rehydrated_summary_body():
     """Deterministic fallback should retain the rehydrated old summary."""
     compressor = _compressor(protect_first_n=3)
     old_summary = "FALLBACK-OLD-SUMMARY durable fact must survive"
+    msgs = _messages_with_default_handoff(old_summary)
 
-    with patch.object(compressor, "_generate_summary", return_value=None):
-        result = compressor.compress(_messages_with_default_handoff(old_summary))
+    with patch.object(
+        ContextCompressor,
+        "_find_tail_cut_by_tokens",
+        return_value=len(msgs) - 1,
+    ):
+        with patch.object(compressor, "_generate_summary", return_value=None):
+            result = compressor.compress(msgs)
 
     result_text = "\n".join(str(msg.get("content", "")) for msg in result)
     assert result_text.count(old_summary) == 1
+    assert compressor._last_summary_dropped_count == 7
     assert sum(
         1 for msg in result if ContextCompressor._is_context_summary_message(msg)
     ) == 1
@@ -295,32 +302,56 @@ def test_fossil_beyond_restart_probe_window_is_still_folded():
 
 
 def test_tail_turns_before_late_handoff_are_not_lost():
-    """Live tail turns before a late handoff should be summarized or kept."""
-    compressor = _compressor(protect_first_n=3)
+    """Live turns before a protected-tail handoff stay verbatim in output."""
+    compressor = _compressor(protect_first_n=1)
     old_summary = "LATE-TAIL-OLD-SUMMARY"
-    msgs = [{"role": "system", "content": "system prompt"}]
-    msgs += [
-        {
-            "role": "user" if idx % 2 else "assistant",
-            "content": f"body {idx}",
-        }
-        for idx in range(1, 9)
-    ]
-    msgs += [
-        {"role": "assistant", "content": "TAIL-BEFORE-SUMMARY-A"},
-        {"role": "user", "content": "TAIL-BEFORE-SUMMARY-B"},
+    msgs = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "task"},
+        {"role": "assistant", "content": "answer"},
+        {"role": "user", "content": "filler A"},
+        {"role": "assistant", "content": "filler B"},
+        {"role": "user", "content": "LIVE-TAIL-FOLLOWUP-must-survive"},
         {"role": "assistant", "content": f"{SUMMARY_PREFIX}\n{old_summary}"},
-        {"role": "user", "content": "final active request"},
     ]
 
-    with patch("agent.context_compressor.call_llm", return_value=_response("fresh summary")) as mock_call:
-        result = compressor.compress(msgs)
+    with patch.object(ContextCompressor, "_find_tail_cut_by_tokens", return_value=5):
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_response("fresh summary"),
+        ) as mock_call:
+            result = compressor.compress(msgs, focus_topic="boundary regression")
 
-    preserved = mock_call.call_args.kwargs["messages"][0]["content"] + "\n" + "\n".join(
-        str(msg.get("content", "")) for msg in result
-    )
-    assert "TAIL-BEFORE-SUMMARY-A" in preserved
-    assert "TAIL-BEFORE-SUMMARY-B" in preserved
+    prompt = mock_call.call_args.kwargs["messages"][0]["content"]
+    result_text = "\n".join(str(msg.get("content", "")) for msg in result)
+    assert "LIVE-TAIL-FOLLOWUP-must-survive" not in prompt
+    assert "LIVE-TAIL-FOLLOWUP-must-survive" in result_text
+    assert old_summary not in result_text
+
+
+def test_user_role_fossil_does_not_satisfy_surviving_user_guard():
+    """A removed user-role handoff cannot be the transcript's only user."""
+    compressor = _compressor(protect_first_n=1)
+    msgs = [
+        {"role": "developer", "content": "protected setup"},
+        {"role": "assistant", "content": "work 1"},
+        {"role": "tool", "content": "result 1"},
+        {"role": "assistant", "content": "work 2"},
+        {"role": "tool", "content": "result 2"},
+        {"role": "tool", "content": "protected tail result"},
+        {"role": "assistant", "content": "protected tail answer"},
+        {"role": "user", "content": f"{SUMMARY_PREFIX}\nremoved user-role handoff"},
+    ]
+
+    with patch.object(ContextCompressor, "_find_tail_cut_by_tokens", return_value=5):
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_response("fresh summary"),
+        ):
+            result = compressor.compress(msgs, focus_topic="user-role regression")
+
+    assert any(msg.get("role") == "user" for msg in result)
+    assert all("removed user-role handoff" not in str(msg.get("content", "")) for msg in result)
 
 
 def test_forced_leading_merged_summary_strips_live_tail_from_summary_body():

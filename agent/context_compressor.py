@@ -3143,24 +3143,21 @@ This compaction should PRIORITISE preserving all information related to the focu
             summary_search_end,
         )
         if summary_hits:
-            summary_idx = summary_hits[-1][0]
             if not self._previous_summary:
                 summary_bodies = [body for _, body in summary_hits if body]
                 if summary_bodies:
                     self._previous_summary = "\n\n".join(summary_bodies)
             summary_indices = {idx for idx, _ in summary_hits}
-            pre_summary_turns = [
+            # Only the compressible middle belongs in the lossy summary input.
+            # A fossil handoff may sit inside the token-budget-protected tail;
+            # live turns before that handoff must remain verbatim in the tail.
+            turns_to_summarize = [
                 msg for idx, msg in enumerate(
-                    messages[compress_start:summary_idx],
+                    messages[compress_start:compress_end],
                     start=compress_start,
                 )
                 if idx not in summary_indices
             ]
-            turns_to_summarize = (
-                pre_summary_turns + messages[summary_idx + 1:compress_end]
-            )
-            if summary_idx >= compress_end:
-                tail_start = summary_idx + 1
         elif self._previous_summary:
             # No handoff summary found in the current messages, but
             # _previous_summary is non-empty — it was set by a different
@@ -3275,7 +3272,7 @@ This compaction should PRIORITISE preserving all information related to the focu
         if not summary:
             if not self.quiet_mode:
                 logger.warning("Summary generation failed — inserting deterministic fallback context summary")
-            n_dropped = compress_end - compress_start
+            n_dropped = len(turns_to_summarize)
             self._last_summary_dropped_count = n_dropped
             self._last_summary_fallback_used = True
             summary = self._build_static_fallback_summary(
@@ -3285,7 +3282,15 @@ This compaction should PRIORITISE preserving all information related to the focu
 
         _merge_summary_into_tail = False
         last_head_role = messages[compress_start - 1].get("role", "user") if compress_start > 0 else "user"
-        first_tail_role = messages[tail_start].get("role", "user") if tail_start < n_messages else None
+        first_tail_idx = next(
+            (i for i in range(tail_start, n_messages) if i not in summary_indices),
+            None,
+        )
+        first_tail_role = (
+            messages[first_tail_idx].get("role", "user")
+            if first_tail_idx is not None
+            else None
+        )
         # When the only protected head message is the system prompt, the
         # summary becomes the first *visible* message in the API request
         # (most adapters — Anthropic, Bedrock — send the system prompt as
@@ -3315,9 +3320,11 @@ This compaction should PRIORITISE preserving all information related to the focu
             _user_survives = any(
                 messages[i].get("role") == "user"
                 for i in range(0, compress_start)
+                if i not in summary_indices
             ) or any(
                 messages[i].get("role") == "user"
-                for i in range(compress_end, n_messages)
+                for i in range(tail_start, n_messages)
+                if i not in summary_indices
             )
             if not _user_survives:
                 _force_user_leading = True
@@ -3361,7 +3368,7 @@ This compaction should PRIORITISE preserving all information related to the focu
             if i in summary_indices:
                 continue
             msg = _fresh_compaction_message_copy(messages[i])
-            if _merge_summary_into_tail and i == tail_start:
+            if _merge_summary_into_tail and i == first_tail_idx:
                 old_content = msg.get("content", "")
                 if _force_user_leading and summary_role == "user":
                     # The summary must be part of the first user-visible
