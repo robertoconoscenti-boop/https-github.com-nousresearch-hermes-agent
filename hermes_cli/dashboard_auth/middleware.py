@@ -46,6 +46,7 @@ _GATE_PUBLIC_PREFIXES: tuple[str, ...] = (
     "/auth/password-login",
     "/auth/logout",
     "/login",
+    "/api/auth/mobile-handoff/consume",
     "/api/auth/providers",
     "/assets/",
     "/favicon.ico",
