@@ -20582,6 +20582,25 @@ async def start_gateway(config: Optional[GatewayConfig] = None, replace: bool = 
     from gateway.code_skew import record_boot_fingerprint
     record_boot_fingerprint()
 
+    # ── Windows hidden console ───────────────────────────────────────
+    # When the gateway is launched as pythonw.exe (GUI subsystem, no console),
+    # every console-subsystem child it spawns (bash, git, cmd, powershell …)
+    # allocates its own visible console → black window flash. Allocate a hidden
+    # console here so descendants inherit it instead. No-op on POSIX and when
+    # a console already exists (interactive CLI/TUI).
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            kernel32 = ctypes.windll.kernel32
+            user32 = ctypes.windll.user32
+            if not kernel32.GetConsoleWindow():
+                kernel32.AllocConsole()
+                hwnd = kernel32.GetConsoleWindow()
+                if hwnd:
+                    user32.ShowWindow(hwnd, 0)
+        except Exception:
+            pass
+
     # ── Duplicate-instance guard ──────────────────────────────────────
     # Prevent two gateways from running under the same HERMES_HOME.
     # The PID file is scoped to HERMES_HOME, so future multi-profile
