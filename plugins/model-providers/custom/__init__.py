@@ -2,10 +2,12 @@
 
 Covers any endpoint registered as provider="custom", including local
 Ollama instances and OpenAI-compatible reasoning endpoints (GLM-5.2 on
-Volcengine ARK, vLLM, llama.cpp). Key quirks:
-  - ollama_num_ctx → extra_body.options.num_ctx (local context window)
-  - reasoning_config disabled → extra_body.think = False
-  - reasoning_config enabled + effort → top-level reasoning_effort
+Volcengine ARK, vLLM, llama.cpp, oMLX). Key quirks:
+  - ollama_num_ctx -> extra_body.options.num_ctx (local context window)
+  - reasoning_config disabled -> model-specific thinking-off field
+    (default: extra_body.think = False; configurable per-model via
+    thinking_field / thinking_subkey in custom_providers config)
+  - reasoning_config enabled + effort -> top-level reasoning_effort
     (the native OpenAI-compatible format GLM/ARK expect; unset omits it
     so the endpoint's server default applies)
 """
@@ -24,6 +26,8 @@ class CustomProfile(ProviderProfile):
         *,
         reasoning_config: dict | None = None,
         ollama_num_ctx: int | None = None,
+        model: str | None = None,
+        base_url: str | None = None,
         **ctx: Any,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         extra_body: dict[str, Any] = {}
@@ -36,13 +40,17 @@ class CustomProfile(ProviderProfile):
             extra_body["options"] = options
 
         # Reasoning / thinking control for custom OpenAI-compatible endpoints
-        # (GLM-5.2 on Volcengine ARK, vLLM, Ollama, llama.cpp, …).
+        # (GLM-5.2 on Volcengine ARK, vLLM, Ollama, llama.cpp, oMLX, ...).
         #
-        #   - disabled  → extra_body.think = False (Ollama's thinking-off flag)
-        #   - enabled + effort set → TOP-LEVEL reasoning_effort string, the
+        #   - disabled  -> emit the model's thinking-off field (default:
+        #     extra_body.think = False, the Ollama convention).  Models
+        #     that need a different wire shape (e.g. chat_template_kwargs.
+        #     enable_thinking) are configured via per-model thinking_field /
+        #     thinking_subkey in custom_providers config.
+        #   - enabled + effort set -> TOP-LEVEL reasoning_effort string, the
         #     format GLM-5.2/ARK and other OpenAI-compatible reasoning APIs
         #     expect (GLM documents "high" and "max"; "max" is its default).
-        #   - enabled + no effort  → omit both, so the endpoint applies its own
+        #   - enabled + no effort  -> omit both, so the endpoint applies its own
         #     server-side default (do NOT force a level the user didn't pick).
         #
         # We deliberately do NOT emit ``think=True`` on enable: it is an
@@ -53,11 +61,45 @@ class CustomProfile(ProviderProfile):
             _effort = (reasoning_config.get("effort") or "").strip().lower()
             _enabled = reasoning_config.get("enabled", True)
             if _effort == "none" or _enabled is False:
-                extra_body["think"] = False
+                self._emit_thinking_disabled(extra_body, model, base_url)
             elif _effort:
                 top_level["reasoning_effort"] = _effort
 
         return extra_body, top_level
+
+    @staticmethod
+    def _emit_thinking_disabled(
+        extra_body: dict[str, Any],
+        model: str | None,
+        base_url: str | None,
+    ) -> None:
+        """Set the correct thinking-off field in *extra_body*.
+
+        Checks per-model config for a ``thinking_field`` / ``thinking_subkey``
+        override (e.g. ``chat_template_kwargs.enable_thinking`` for Qwen on
+        oMLX).  Falls back to the Ollama-style ``think = False``.
+        """
+        thinking_cfg = None
+        if model and base_url:
+            try:
+                from hermes_cli.config import get_custom_provider_thinking_field
+                thinking_cfg = get_custom_provider_thinking_field(model, base_url)
+            except Exception:
+                pass
+
+        if thinking_cfg:
+            field = thinking_cfg["field"]
+            subkey = thinking_cfg.get("subkey")
+            if subkey:
+                nested = extra_body.get(field, {})
+                if not isinstance(nested, dict):
+                    nested = {}
+                nested[subkey] = False
+                extra_body[field] = nested
+            else:
+                extra_body[field] = False
+        else:
+            extra_body["think"] = False
 
     def fetch_models(
         self,
