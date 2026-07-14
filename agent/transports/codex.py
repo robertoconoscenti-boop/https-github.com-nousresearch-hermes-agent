@@ -171,6 +171,9 @@ class ResponsesApiTransport(ProviderTransport):
             # xAI Responses tops out at high; keep generic stronger values usable.
             _effort_clamp.update({"xhigh": "high", "max": "high", "ultra": "high"})
         reasoning_effort = _effort_clamp.get(reasoning_effort, reasoning_effort)
+        if is_codex_backend and reasoning_effort == "max":
+            # The Codex backend rejects ``max`` but accepts ``xhigh``.
+            reasoning_effort = "xhigh"
 
         response_tools = _responses_tools(tools)
 
