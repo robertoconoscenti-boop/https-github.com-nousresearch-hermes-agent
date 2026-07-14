@@ -5,6 +5,7 @@ import {
   appendAssistantTextPart,
   appendReasoningPart,
   chatMessageText,
+  mergeFinalAssistantText,
   preserveLocalAssistantErrors,
   renderMediaTags,
   toChatMessages,
@@ -782,6 +783,216 @@ describe('upsertToolPart', () => {
     expect((part as Extract<ChatMessagePart, { type: 'tool-call' }>).result).toMatchObject({
       data: { web: [{ title: 'Suva forecast' }] },
       summary: 'Did 1 search in 0.5s'
+    })
+  })
+})
+
+describe('mergeFinalAssistantText', () => {
+  const textParts = (parts: ChatMessagePart[]) =>
+    parts.filter((p): p is Extract<ChatMessagePart, { type: 'text' }> => p.type === 'text').map(p => p.text)
+
+  describe('keepInterim = true (default / comprehensive)', () => {
+    it('keeps interim narration and upgrades the trailing segment in place', () => {
+      // text → tool → text, final text restates only the LAST segment.
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Let me check the repo.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = appendAssistantTextPart(parts, 'No CI here.')
+
+      const merged = mergeFinalAssistantText(parts, 'No CI here.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Let me check the repo.', 'No CI here.'])
+    })
+
+    it('appends the final text as a new part when it does not restate the last streamed segment', () => {
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Working on it.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+
+      // No trailing text part after the tool; final text is genuinely new.
+      const merged = mergeFinalAssistantText(parts, 'All done.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Working on it.', 'All done.'])
+    })
+
+    it('drops reasoning the final text restates but keeps interim narration', () => {
+      let parts: ChatMessagePart[] = appendReasoningPart([], 'The answer is 42.')
+      parts = appendAssistantTextPart(parts, 'Intermediate note.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+
+      const merged = mergeFinalAssistantText(parts, 'The answer is 42.', true)
+
+      // reasoning that the final text restates is dropped; interim text stays;
+      // the new final text is appended.
+      expect(merged.some(p => p.type === 'reasoning')).toBe(false)
+      expect(textParts(merged)).toEqual(['Intermediate note.', 'The answer is 42.'])
+    })
+
+    // Regression: reasoning dedup must NOT drop a reasoning block merely because
+    // the (often short/generic) final text is a PREFIX of it. A closing "Done."
+    // / "Yes." / "OK" must not swallow a longer reasoning block that carries
+    // substantive content the final never restates. Only reasoning the final
+    // fully covers (reasoning ⊆ final) is a true restatement and may be dropped.
+    it('keeps a longer reasoning block when the final text is only a short prefix of it', () => {
+      const parts: ChatMessagePart[] = appendReasoningPart(
+        [],
+        'Done. Note: the API key in config is expired and needs rotation within 24h.'
+      )
+
+      const merged = mergeFinalAssistantText(parts, 'Done.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['reasoning', 'text'])
+      expect(merged.some(p => p.type === 'reasoning')).toBe(true)
+      expect(textParts(merged)).toEqual(['Done.'])
+    })
+
+    it('keeps non-restating reasoning in lean mode too (final is a short prefix)', () => {
+      const parts: ChatMessagePart[] = appendReasoningPart(
+        [],
+        'OK — but first we must migrate the schema, then backfill, then flip the flag.'
+      )
+
+      const merged = mergeFinalAssistantText(parts, 'OK', false)
+
+      expect(merged.some(p => p.type === 'reasoning')).toBe(true)
+      expect(textParts(merged)).toEqual(['OK'])
+    })
+
+    it('still drops reasoning that is fully covered by the final text', () => {
+      // reasoning ⊆ final (final restates and extends it) → genuine restatement.
+      const parts: ChatMessagePart[] = appendReasoningPart([], 'The fix is a retry.')
+
+      const merged = mergeFinalAssistantText(parts, 'The fix is a retry. It ships today.', true)
+
+      expect(merged.some(p => p.type === 'reasoning')).toBe(false)
+      expect(textParts(merged)).toEqual(['The fix is a retry. It ships today.'])
+    })
+
+    it('returns kept parts unchanged when the final text is empty', () => {
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Only narration.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+
+      const merged = mergeFinalAssistantText(parts, '', true)
+
+      expect(textParts(merged)).toEqual(['Only narration.'])
+    })
+
+    // Regression: the in-place upgrade must be limited to text in the TERMINAL
+    // segment (after the last tool/non-stream part). When the final text was not
+    // streamed as a trailing part and happens to match an EARLIER pre-tool
+    // narration, the backward scan must NOT reach across the tool boundary and
+    // overwrite that earlier part — it must append, so the final response keeps
+    // its position after the tool.
+    it('appends (not replaces pre-tool) when unstreamed final text matches earlier narration across a tool boundary', () => {
+      // text("Checking the config.") → tool → complete("Checking the config.")
+      // The final text is NOT streamed (no trailing text part after the tool).
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Checking the config.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1', result: { output: 'ok' } }, 'complete')
+
+      const merged = mergeFinalAssistantText(parts, 'Checking the config.', true)
+
+      // The final segment must land AFTER the tool, not overwrite the pre-tool
+      // narration in place.
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Checking the config.', 'Checking the config.'])
+    })
+
+    it('replaces in place only when the matching text is already in the terminal (post-tool) segment', () => {
+      // Guard the other side: a streamed trailing text part that matches the
+      // final IS in the terminal segment and MUST be upgraded in place (no dup).
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Diagnosing.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1', result: { output: 'ok' } }, 'complete')
+      parts = appendAssistantTextPart(parts, 'Root cause found.')
+
+      const merged = mergeFinalAssistantText(parts, 'Root cause found.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Diagnosing.', 'Root cause found.'])
+    })
+
+    it('preserves every narration segment across multiple tools in a deep turn', () => {
+      // text → tool → text → tool → text, final restates only the last segment.
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Step one.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1', result: { output: 'x' } }, 'complete')
+      parts = appendAssistantTextPart(parts, 'Step two.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-2' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-2', result: { output: 'x' } }, 'complete')
+      parts = appendAssistantTextPart(parts, 'Final conclusion.')
+
+      const merged = mergeFinalAssistantText(parts, 'Final conclusion.', true)
+
+      expect(textParts(merged)).toEqual(['Step one.', 'Step two.', 'Final conclusion.'])
+    })
+
+    it('appends after the LAST tool when unstreamed final matches a non-terminal middle segment across two boundaries', () => {
+      // text → tool → text → tool, unstreamed final == the MIDDLE narration.
+      // Must append after the last tool, not replace the middle part in place.
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Analyzing.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1', result: { output: 'x' } }, 'complete')
+      parts = appendAssistantTextPart(parts, 'Digging deeper.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-2' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-2', result: { output: 'x' } }, 'complete')
+
+      const merged = mergeFinalAssistantText(parts, 'Digging deeper.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'text', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Analyzing.', 'Digging deeper.', 'Digging deeper.'])
+    })
+
+    it('treats reasoning as transparent in the terminal segment (upgrades the trailing text in place)', () => {
+      // …tool → reasoning → text, streamed final matches the trailing text.
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Intro.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1', result: { output: 'x' } }, 'complete')
+      parts = appendReasoningPart(parts, 'weighing options')
+      parts = appendAssistantTextPart(parts, 'Answer.')
+
+      const merged = mergeFinalAssistantText(parts, 'Answer.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'reasoning', 'text'])
+      expect(textParts(merged)).toEqual(['Intro.', 'Answer.'])
+    })
+
+    it('upgrades the terminal text in place when the final EXTENDS a truncated streamed segment', () => {
+      // Streaming cut off; message.complete carries the full text.
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Intro.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1', result: { output: 'x' } }, 'complete')
+      parts = appendAssistantTextPart(parts, 'The fix is')
+
+      const merged = mergeFinalAssistantText(parts, 'The fix is to add a retry.', true)
+
+      expect(merged.map(p => p.type)).toEqual(['text', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Intro.', 'The fix is to add a retry.'])
+    })
+  })
+
+  describe('keepInterim = false (lean / legacy collapse)', () => {
+    it('drops every interim text part and re-appends only the final text', () => {
+      let parts: ChatMessagePart[] = appendAssistantTextPart([], 'Let me check the repo.')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+      parts = appendAssistantTextPart(parts, 'No CI here.')
+
+      const merged = mergeFinalAssistantText(parts, 'No CI here.', false)
+
+      // Historical behavior: tool survives, all text collapses to one trailing part.
+      expect(merged.map(p => p.type)).toEqual(['tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['No CI here.'])
+    })
+
+    it('keeps tool/reasoning parts the final text does not restate', () => {
+      let parts: ChatMessagePart[] = appendReasoningPart([], 'unrelated thought')
+      parts = appendAssistantTextPart(parts, 'chatter')
+      parts = upsertToolPart(parts, { name: 'terminal', tool_id: 'tc-1' }, 'running')
+
+      const merged = mergeFinalAssistantText(parts, 'Final answer.', false)
+
+      expect(merged.map(p => p.type)).toEqual(['reasoning', 'tool-call', 'text'])
+      expect(textParts(merged)).toEqual(['Final answer.'])
     })
   })
 })

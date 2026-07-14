@@ -1,6 +1,10 @@
 import type { ThreadMessageLike } from '@assistant-ui/react'
 
-import { dedupeGeneratedImageEchoesInParts } from '@/lib/generated-images'
+import {
+  dedupeGeneratedImageEchoesInParts,
+  generatedImageEchoSources,
+  stripGeneratedImageEchoes
+} from '@/lib/generated-images'
 import { mediaDisplayLabel, mediaMarkdownHref } from '@/lib/media'
 import { normalize } from '@/lib/text'
 import { parseTodos } from '@/lib/todos'
@@ -258,6 +262,129 @@ export function appendAssistantTextPart(parts: ChatMessagePart[], delta: string)
   }
 
   return next
+}
+
+// Whitespace-collapse WITHOUT lowercasing. Deliberately NOT the module's
+// imported `normalize` (which lowercases): this must match the streamed text
+// byte-for-byte modulo whitespace so the final-vs-streamed prefix test is
+// case-sensitive, matching the historical completion-merge behavior.
+function normalizeWhitespace(value: string): string {
+  return value.replace(/\s+/g, ' ').trim()
+}
+
+/** Merge the turn's final text (`message.complete.text` == the agent's LAST
+ *  assistant segment) into the streamed parts.
+ *
+ *  `keepInterim` mirrors `display.interim_assistant_messages` (default true).
+ *  When true, earlier narration streamed between tool calls is preserved and
+ *  only the trailing streamed text segment — the one the final text restates —
+ *  is upgraded in place (re-rendered + image-echo-stripped). This matches what
+ *  the reload path (`toChatMessages`) and the Ink TUI (`recordMessageComplete`)
+ *  already produce. When false, every text part is dropped and the final text
+ *  is re-appended as one trailing part (the legacy lean view).
+ *
+ *  Reasoning parts that the final text restates are always dropped (unchanged
+ *  from the original behavior); other non-text parts (tools, images) are kept. */
+export function mergeFinalAssistantText(
+  parts: ChatMessagePart[],
+  finalText: string,
+  keepInterim: boolean
+): ChatMessagePart[] {
+  const visibleFinalText = stripGeneratedImageEchoes(finalText, generatedImageEchoSources(parts)).trim()
+  const dedupeReference = normalizeWhitespace(visibleFinalText)
+
+  const restatesReference = (candidate: string): boolean => {
+    const r = normalizeWhitespace(candidate)
+
+    return Boolean(r) && (dedupeReference.startsWith(r) || r.startsWith(dedupeReference))
+  }
+
+  // Reasoning dedup is stricter than text-part matching: a reasoning block is a
+  // restatement ONLY when the final text fully covers it (reasoning ⊆ final).
+  // We deliberately do NOT use the reverse "final is a prefix of reasoning"
+  // direction here — a short/generic closing line ("Done." / "OK" / "Yes.")
+  // would otherwise swallow a longer reasoning block that carries substantive
+  // content the final never restates. (The reverse direction is only needed for
+  // the terminal-TEXT in-place upgrade below, where a truncated stream is later
+  // extended by the final — reasoning has no such case.)
+  const reasoningRestatedByFinal = (candidate: string): boolean => {
+    const r = normalizeWhitespace(candidate)
+
+    return Boolean(r) && dedupeReference.startsWith(r)
+  }
+
+  // Lean mode: drop ALL text parts, drop reasoning the final text restates,
+  // keep everything else, then re-append the final text. Byte-identical to the
+  // pre-fix behavior.
+  if (!keepInterim) {
+    const kept = parts.filter(part => {
+      if (part.type === 'text') {
+        return false
+      }
+
+      if (part.type !== 'reasoning' || !dedupeReference) {
+        return true
+      }
+
+      return !reasoningRestatedByFinal((part as { text: string }).text)
+    })
+
+    return visibleFinalText ? [...kept, assistantTextPart(visibleFinalText)] : kept
+  }
+
+  // Comprehensive mode: keep interim narration. Still drop reasoning the final
+  // text restates, but preserve every text part.
+  const kept = parts.filter(part => {
+    if (part.type !== 'reasoning' || !dedupeReference) {
+      return true
+    }
+
+    return !reasoningRestatedByFinal((part as { text: string }).text)
+  })
+
+  if (!visibleFinalText) {
+    return kept
+  }
+
+  const rendered = assistantTextPart(visibleFinalText)
+
+  // Upgrade in place ONLY within the TERMINAL segment — the run of text/reasoning
+  // parts after the last tool (or other non-stream) part. The final text is the
+  // agent's last streamed segment, so if it was streamed it is the trailing text
+  // part in that terminal segment: upgrade it (rendered + echo-stripped), no dup.
+  //
+  // The scan MUST stop at the first tool/non-stream boundary. Otherwise, when the
+  // final text was NOT streamed as a trailing part and happens to match an earlier
+  // pre-tool narration, a boundary-crossing scan would overwrite that earlier part
+  // in place — dropping the terminal segment and misplacing the final response
+  // before the tool. When no terminal-segment text matches, append (final text is
+  // genuinely new and belongs after the tool).
+  let terminalTextIndex = -1
+
+  for (let i = kept.length - 1; i >= 0; i--) {
+    const part = kept[i]
+
+    if (part.type === 'text') {
+      terminalTextIndex = i
+
+      break
+    }
+
+    // Reasoning is transparent within a streamed segment; anything else
+    // (tool-call, image, …) closes the terminal segment.
+    if (part.type !== 'reasoning') {
+      break
+    }
+  }
+
+  if (terminalTextIndex >= 0 && restatesReference((kept[terminalTextIndex] as { text: string }).text)) {
+    const next = [...kept]
+    next[terminalTextIndex] = rendered
+
+    return next
+  }
+
+  return [...kept, rendered]
 }
 
 export function hasToolPart(message: ChatMessage): boolean {
