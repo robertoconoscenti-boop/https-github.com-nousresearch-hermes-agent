@@ -50,6 +50,19 @@ import type { ClientSessionState } from '../../../types'
 
 import { hasSessionInfoStatePatch, sessionInfoStatePatch, SUBAGENT_EVENT_TYPES, toTodoPayload } from './utils'
 
+const LEGACY_INTERRUPT_STATUS_PREFIXES = [
+  'Operation interrupted: waiting for model response (',
+  'Operation interrupted during retry (',
+  'Operation interrupted: handling API error (',
+  'Operation interrupted: retrying API call after error ('
+] as const
+
+const isLegacyInterruptStatus = (text: string) => {
+  const normalized = text.trim()
+
+  return normalized === 'Operation interrupted.' || LEGACY_INTERRUPT_STATUS_PREFIXES.some(prefix => normalized.startsWith(prefix))
+}
+
 interface GatewayEventDeps {
   activeSessionIdRef: MutableRefObject<string | null>
   compactedTurnRef: MutableRefObject<Set<string>>
@@ -57,7 +70,7 @@ interface GatewayEventDeps {
   nativeSubagentSessionsRef: MutableRefObject<Set<string>>
   appendAssistantDelta: (sessionId: string, delta: string) => void
   appendReasoningDelta: (sessionId: string, delta: string, replace?: boolean) => void
-  completeAssistantMessage: (sessionId: string, text: string) => void
+  completeAssistantMessage: (sessionId: string, text: string, interrupted?: boolean) => void
   failAssistantMessage: (sessionId: string, errorMessage: string) => void
   flushQueuedDeltas: (sessionId?: string) => void
   queryClient: QueryClient
@@ -356,26 +369,41 @@ export function useGatewayEventHandler(deps: GatewayEventDeps) {
 
         flushQueuedDeltas(sessionId)
 
-        playCompletionSound()
+        const completionInterrupted = payload?.status === 'interrupted' || sessionInterrupted(sessionId)
+        const completionText = coerceGatewayText(payload?.text) || coerceGatewayText(payload?.rendered)
 
-        const finalText = coerceGatewayText(payload?.text) || coerceGatewayText(payload?.rendered)
-        completeAssistantMessage(sessionId, finalText)
+        const finalText =
+          completionInterrupted && isLegacyInterruptStatus(completionText)
+            ? ''
+            : completionText
+
+        if (!completionInterrupted) {
+          playCompletionSound()
+        }
+
+        completeAssistantMessage(sessionId, finalText, completionInterrupted)
 
         if (isActiveEvent) {
           setTurnStartedAt(null)
 
-          // Pet beat: a finished turn always celebrates — go straight to the
-          // jump, never linger on the run/reason pose. One atom update (clears
-          // toolRunning/reasoning AND sets celebrate together) so no stray "run"
-          // frame leaks to the sprite — including the popped-out overlay, which
-          // mirrors each activity change. The jump runs ~2 loops, then settles.
-          flashPetActivity({ celebrate: true, reasoning: false, toolRunning: false }, 2200)
+          if (completionInterrupted) {
+            // Clear stale working poses without turning cancellation into a
+            // completion celebration.
+            setPetActivity({ reasoning: false, toolRunning: false })
+          } else {
+            // Pet beat: a finished turn always celebrates — go straight to the
+            // jump, never linger on the run/reason pose. One atom update (clears
+            // toolRunning/reasoning AND sets celebrate together) so no stray "run"
+            // frame leaks to the sprite — including the popped-out overlay, which
+            // mirrors each activity change. The jump runs ~2 loops, then settles.
+            flashPetActivity({ celebrate: true, reasoning: false, toolRunning: false }, 2200)
 
-          // Light up the pet's mail icon if the user wasn't looking when the turn
-          // finished — a glanceable "new message" hint on the popped-out overlay.
-          // Cleared when they open the app via the mail icon or refocus the window.
-          if (typeof document !== 'undefined' && !document.hasFocus()) {
-            markPetUnread()
+            // Light up the pet's mail icon if the user wasn't looking when the turn
+            // finished — a glanceable "new message" hint on the popped-out overlay.
+            // Cleared when they open the app via the mail icon or refocus the window.
+            if (typeof document !== 'undefined' && !document.hasFocus()) {
+              markPetUnread()
+            }
           }
         }
 
