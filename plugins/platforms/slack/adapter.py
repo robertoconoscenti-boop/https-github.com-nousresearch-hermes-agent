@@ -62,6 +62,11 @@ except ImportError:  # pragma: no cover - plugin loaded outside package context
 
 logger = logging.getLogger(__name__)
 
+_THREAD_CONTEXT_MARKER = (
+    "[Thread context — prior messages in this thread "
+    "(not yet in conversation history)"
+)
+
 # ContextVar carrying the user_id of the slash-command invoker.
 # Set in _handle_slash_command, read in send() to match the correct
 # stashed response_url when multiple users issue commands on the same
@@ -2377,6 +2382,14 @@ class SlackAdapter(BasePlatformAdapter):
 
     # ----- Internal handlers -----
 
+    def _message_has_thread_context_marker(self, text: str) -> bool:
+        """Return whether a message already contains injected thread context."""
+        return _THREAD_CONTEXT_MARKER in (text or "")
+
+    def _is_investigate_thread_trigger(self, text: str) -> bool:
+        """Return whether a thread message should force thread-context fetch."""
+        return bool(re.match(r"^\s*investigate(?:\s|:|$)", text or "", re.IGNORECASE))
+
     def _assistant_thread_key(
         self, channel_id: str, thread_ts: str
     ) -> Optional[Tuple[str, str]]:
@@ -2883,13 +2896,20 @@ class SlackAdapter(BasePlatformAdapter):
                     for t in to_remove:
                         self._mentioned_threads.discard(t)
 
-        # When entering a thread for the first time (no existing session),
-        # fetch thread context so the agent understands the conversation.
-        if is_thread_reply and not self._has_active_session_for_thread(
+        has_active_session = is_thread_reply and self._has_active_session_for_thread(
             channel_id=channel_id,
             thread_ts=event_thread_ts,
             user_id=user_id,
-        ):
+        )
+        # Normally context is prepended only on the first turn. Investigation
+        # prompts force a refresh because an interrupted earlier turn may have
+        # created the session without ever hydrating its Slack parent/thread.
+        force_thread_context = (
+            is_thread_reply
+            and self._is_investigate_thread_trigger(text)
+            and not self._message_has_thread_context_marker(text)
+        )
+        if is_thread_reply and (not has_active_session or force_thread_context):
             thread_context = await self._fetch_thread_context(
                 channel_id=channel_id,
                 thread_ts=event_thread_ts,
