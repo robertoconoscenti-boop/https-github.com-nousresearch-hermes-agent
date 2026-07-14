@@ -32,6 +32,7 @@ Requires:
 """
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import json
@@ -65,10 +66,13 @@ from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import (
     MEDIA_TAG_CLEANUP_RE,
     BasePlatformAdapter,
+    MessageEvent,
+    MessageType,
     SendResult,
     is_network_accessible,
     validate_media_delivery_path,
 )
+from gateway.session import SessionSource
 from agent.redact import redact_sensitive_text
 from gateway.readiness import collect_runtime_readiness
 
@@ -894,6 +898,39 @@ except Exception:  # pragma: no cover - scanner is optional hardening
     _scan_cron_prompt = None
 
 
+@contextlib.contextmanager
+def _use_profile_and_secret_scope(profile):
+    """Bind a routed agent profile's HOME **and** its fail-closed credential scope for one run.
+
+    ``use_profile`` alone routes the home (``get_hermes_home`` reads the profile ContextVar) but
+    does NOT install the credential scope.  Under ``gateway.multiplex_profiles`` that leaves
+    ``get_secret`` — reached in the agent run via ``credential_pool`` when resolving the LLM/provider
+    key — *unscoped*, so it fails closed (``UnscopedSecretError``) or reads another profile's
+    process-global value.  This mirrors the base adapter's ``_profile_runtime_scope``: install the
+    profile's ``.env`` secret scope alongside the home binding.  ``None`` is a no-op, so single-agent
+    installs pay nothing.  Bind inside the executor thread — ContextVars don't cross the boundary.
+    """
+    from agent.profile import use_profile
+
+    if profile is None:
+        with use_profile(None):
+            yield
+        return
+
+    from agent.secret_scope import (
+        build_profile_secret_scope,
+        reset_secret_scope,
+        set_secret_scope,
+    )
+
+    with use_profile(profile):
+        secret_token = set_secret_scope(build_profile_secret_scope(profile.resolved_home))
+        try:
+            yield
+        finally:
+            reset_secret_scope(secret_token)
+
+
 class APIServerAdapter(BasePlatformAdapter):
     """
     OpenAI-compatible HTTP API server adapter.
@@ -1292,6 +1329,112 @@ class APIServerAdapter(BasePlatformAdapter):
             )
 
         return raw, None
+
+    # ------------------------------------------------------------------
+    # Multi-agent routing
+    # ------------------------------------------------------------------
+
+    # Routing identity headers.  These are optional and fully backward
+    # compatible — when absent, every request resolves to ``default_agent``
+    # just like before.  Header names mirror ``X-Hermes-Session-Id`` /
+    # ``X-Hermes-Session-Key`` already used by this adapter.
+    _AGENT_CHAT_ID_HEADER = "X-Hermes-Chat-Id"
+    _AGENT_USER_ID_HEADER = "X-Hermes-User-Id"
+    _AGENT_THREAD_ID_HEADER = "X-Hermes-Thread-Id"
+
+    def _read_routing_header(
+        self, request: "web.Request", name: str,
+    ) -> Optional[str]:
+        """Return a sanitised routing header value or ``None``.
+
+        Why: Reuses the same control-character and length caps as the
+        session headers so a malicious caller cannot inject CRLF or burn
+        memory by passing a multi-kilobyte chat id.
+        What: Strips whitespace, rejects CRLF/NUL, caps at
+        ``_MAX_SESSION_HEADER_LEN``.
+        Test: Pass headers with CRLF, overlong values, and valid values;
+        assert None / stripped string returned respectively.
+        """
+        raw = request.headers.get(name, "").strip()
+        if not raw:
+            return None
+        if re.search(r'[\r\n\x00]', raw):
+            return None
+        if len(raw) > self._MAX_SESSION_HEADER_LEN:
+            return None
+        return raw
+
+    def _resolve_agent_profile(self, request: "web.Request"):
+        """Resolve the routed ``AgentProfile`` for *request*.
+
+        Why: Bridges the inbound X-Hermes-* routing headers to the shared
+        ``_attach_agent_id`` hook (declarative routes + ``select_agent``
+        plugin) and the gateway's AgentProfile registry so every HTTP
+        endpoint can route to the correct per-agent home directory.
+        What: Builds a synthetic ``SessionSource`` from the routing
+        headers, stamps ``agent_id`` via ``_attach_agent_id``, then looks
+        up the resolved id in ``_gateway_ref._agent_registry``.  Returns
+        ``(profile, agent_id)``.  When no profile is registered (legacy
+        single-agent install) ``profile`` is ``None`` — callers should
+        simply skip the ``use_profile`` wrapper.
+        Test: Pass a request with ``X-Hermes-Chat-Id: calendar-propose``
+        where a route maps that chat_id → "calendar-propose" and the
+        registry has an AgentProfile for that id; assert the returned
+        profile is the expected object and agent_id matches.
+        """
+        chat_id = self._read_routing_header(request, self._AGENT_CHAT_ID_HEADER)
+        user_id = self._read_routing_header(request, self._AGENT_USER_ID_HEADER)
+        thread_id = self._read_routing_header(request, self._AGENT_THREAD_ID_HEADER)
+
+        source = SessionSource(
+            platform=Platform.API_SERVER,
+            # chat_id is non-optional on SessionSource; fall back to the
+            # empty string when no header was supplied so the resolver can
+            # still apply ``platform: api_server`` style routes.
+            chat_id=chat_id or "",
+            chat_type="dm",
+            user_id=user_id,
+            thread_id=thread_id,
+        )
+        event = MessageEvent(text="", message_type=MessageType.TEXT, source=source)
+        try:
+            self._attach_agent_id(event)
+        except Exception as exc:  # never break dispatch on a routing bug
+            logger.debug("[%s] route resolution failed: %s", self.name, exc)
+
+        agent_id = getattr(event.source, "agent_id", None) or (
+            self._default_agent_id or "main"
+        )
+
+        profile = None
+        registry = getattr(self._gateway_ref, "_agent_registry", None) if self._gateway_ref else None
+        if registry is not None:
+            profile = registry.get(agent_id)
+        logger.info(
+            "[%s] routed to agent: %s (chat_id=%r user_id=%r thread_id=%r)",
+            self.name, agent_id, chat_id, user_id, thread_id,
+        )
+        return profile, agent_id
+
+    def _profile_for_agent_id(self, agent_id: Optional[str]) -> Optional[Any]:
+        """Look up an AgentProfile by *agent_id* from the gateway registry.
+
+        Why: Stateful session turns need to resolve the persisted agent_id to
+        its AgentProfile so _run_agent can apply the correct home dir and
+        credential scope — without re-running header-based route resolution
+        (which would silently fall back to 'main' on requests with no headers).
+        What: Returns the AgentProfile registered under *agent_id*, or None if
+        the id is absent/None, not in the registry, or the registry is
+        unavailable (legacy single-agent install).  None is the no-op sentinel
+        that _run_agent/_use_profile_and_secret_scope treats as "use defaults".
+        Test: Pass a known agent_id with a wired registry and assert the
+        correct AgentProfile is returned; pass None or an unknown id and
+        assert None is returned.
+        """
+        if not agent_id:
+            return None
+        registry = getattr(self._gateway_ref, "_agent_registry", None) if self._gateway_ref else None
+        return registry.get(agent_id) if registry else None
 
     # ------------------------------------------------------------------
     # Session DB helper
@@ -1913,7 +2056,18 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_prompt")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_prompt must be a string", code="invalid_system_prompt"), status=400)
-        db.create_session(session_id, "api_server", model=str(model) if model else None, system_prompt=system_prompt)
+        # Resolve the routed agent at session creation time so the persisted
+        # agent_id is correct from the first write.  The first-writer-wins
+        # COALESCE in _insert_session_row means a later backfill cannot fix
+        # a row that was created with the DEFAULT 'main'.
+        _, resolved_agent_id = self._resolve_agent_profile(request)
+        db.create_session(
+            session_id,
+            "api_server",
+            model=str(model) if model else None,
+            system_prompt=system_prompt,
+            agent_id=resolved_agent_id,
+        )
         title = body.get("title")
         if title is not None:
             try:
@@ -2016,6 +2170,12 @@ class APIServerAdapter(BasePlatformAdapter):
         # create a child session that carries the transcript forward. This uses
         # SessionDB's native parent_session_id/end_reason visibility model rather
         # than inventing a parallel fork store.
+        #
+        # agent_id is inherited from the source session, not re-resolved from
+        # routing headers.  A fork is a continuation of the parent conversation
+        # lineage and was already routed to a specific agent when it was first
+        # created; the fork endpoint carries no routing headers, so re-resolving
+        # would fall back to the default ('main') and break agent isolation.
         db.end_session(source_id, "branched")
         db.create_session(
             fork_id,
@@ -2023,6 +2183,7 @@ class APIServerAdapter(BasePlatformAdapter):
             model=source.get("model"),
             system_prompt=source.get("system_prompt"),
             parent_session_id=source_id,
+            agent_id=source.get("agent_id") or "main",
         )
         messages = db.get_messages(source_id)
         db.replace_messages(fork_id, messages)
@@ -2047,7 +2208,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if key_err is not None:
             return key_err
         session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        session, err = self._get_existing_session_or_404(session_id)
         if err:
             return err
         body, err = await self._read_json_body(request)
@@ -2059,6 +2220,11 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_message must be a string", code="invalid_system_message"), status=400)
+        # Use the agent this session was originally routed to (first-writer-wins
+        # model set at creation time).  Re-resolving from request headers would
+        # silently fall back to 'main' when no routing headers are present.
+        session_agent_id = (session or {}).get("agent_id") if isinstance(session, dict) else None
+        agent_profile = self._profile_for_agent_id(session_agent_id)
         history = self._conversation_history_for_session(session_id)
         result, usage = await self._run_agent(
             user_message=user_message,
@@ -2066,6 +2232,7 @@ class APIServerAdapter(BasePlatformAdapter):
             ephemeral_system_prompt=system_prompt,
             session_id=session_id,
             gateway_session_key=gateway_session_key,
+            agent_profile=agent_profile,
         )
         effective_session_id = result.get("session_id") if isinstance(result, dict) else session_id
         final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
@@ -2089,7 +2256,7 @@ class APIServerAdapter(BasePlatformAdapter):
         if key_err is not None:
             return key_err
         session_id = request.match_info["session_id"]
-        _, err = self._get_existing_session_or_404(session_id)
+        session, err = self._get_existing_session_or_404(session_id)
         if err:
             return err
         body, err = await self._read_json_body(request)
@@ -2101,6 +2268,10 @@ class APIServerAdapter(BasePlatformAdapter):
         system_prompt = body.get("system_message") or body.get("instructions")
         if system_prompt is not None and not isinstance(system_prompt, str):
             return web.json_response(_openai_error("system_message must be a string", code="invalid_system_message"), status=400)
+        # Resolve the session's persisted agent so streaming turns honour the
+        # same routing decision made at session creation (first-writer-wins).
+        session_agent_id = (session or {}).get("agent_id") if isinstance(session, dict) else None
+        agent_profile = self._profile_for_agent_id(session_agent_id)
 
         loop = asyncio.get_running_loop()
         queue: "asyncio.Queue[Optional[tuple[str, Dict[str, Any]]]]" = asyncio.Queue()
@@ -2155,6 +2326,7 @@ class APIServerAdapter(BasePlatformAdapter):
                     stream_delta_callback=_delta,
                     tool_progress_callback=_tool_progress,
                     gateway_session_key=gateway_session_key,
+                    agent_profile=agent_profile,
                 )
                 final_response = _resolve_media_to_data_urls(result.get("final_response", "") if isinstance(result, dict) else "")
                 effective_session_id = result.get("session_id", session_id) if isinstance(result, dict) else session_id
@@ -2228,6 +2400,11 @@ class APIServerAdapter(BasePlatformAdapter):
         limited = self._concurrency_limited_response()
         if limited is not None:
             return limited
+
+        # Resolve the routed agent profile from X-Hermes-Chat-Id / -User-Id /
+        # -Thread-Id headers.  Absent headers fall through to ``default_agent``,
+        # preserving backward compatibility for existing OpenAI-API callers.
+        agent_profile, _agent_id = self._resolve_agent_profile(request)
 
         # Parse request body
         try:
@@ -2439,6 +2616,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent_ref=agent_ref,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                agent_profile=agent_profile,
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -2459,6 +2637,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                agent_profile=agent_profile,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -3367,6 +3546,10 @@ class APIServerAdapter(BasePlatformAdapter):
         if key_err is not None:
             return key_err
 
+        # Resolve the routed agent profile from X-Hermes-Chat-Id headers
+        # (see _resolve_agent_profile).  No header → default_agent.
+        agent_profile, _agent_id = self._resolve_agent_profile(request)
+
         # Parse request body
         try:
             body = await request.json()
@@ -3523,6 +3706,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 agent_ref=agent_ref,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                agent_profile=agent_profile,
             ))
             # Ensure SSE drain loops can terminate without relying on polling
             # agent_task.done(), which can race with queue timeout checks.
@@ -3557,6 +3741,7 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id,
                 gateway_session_key=gateway_session_key,
                 route=route,
+                agent_profile=agent_profile,
             )
 
         idempotency_key = request.headers.get("Idempotency-Key")
@@ -4206,6 +4391,7 @@ class APIServerAdapter(BasePlatformAdapter):
         agent_ref: Optional[list] = None,
         gateway_session_key: Optional[str] = None,
         route: Optional[Dict[str, Any]] = None,
+        agent_profile: Optional[Any] = None,
     ) -> tuple:
         """
         Create an agent and run a conversation in a thread executor.
@@ -4221,6 +4407,13 @@ class APIServerAdapter(BasePlatformAdapter):
         at ``agent_ref[0]`` before ``run_conversation`` begins.  This allows
         callers (e.g. the SSE writer) to call ``agent.interrupt()`` from
         another thread to stop in-progress LLM calls.
+
+        When *agent_profile* is set, the AgentProfile ContextVar is bound
+        for the duration of the run so SOUL.md, memory, skills, and
+        toolset resolution all resolve to the per-agent home directory.
+        Binding happens inside the executor thread because asyncio's
+        default executor does not propagate ContextVars across the
+        thread boundary.
         """
         loop = asyncio.get_running_loop()
 
@@ -4233,36 +4426,41 @@ class APIServerAdapter(BasePlatformAdapter):
                 session_id=session_id or "",
             )
             try:
-                agent = self._create_agent(
-                    ephemeral_system_prompt=ephemeral_system_prompt,
-                    session_id=session_id,
-                    stream_delta_callback=stream_delta_callback,
-                    tool_progress_callback=tool_progress_callback,
-                    tool_start_callback=tool_start_callback,
-                    tool_complete_callback=tool_complete_callback,
-                    gateway_session_key=gateway_session_key,
-                    route=route,
-                )
-                if agent_ref is not None:
-                    agent_ref[0] = agent
-                effective_task_id = session_id or str(uuid.uuid4())
-                result = agent.run_conversation(
-                    user_message=user_message,
-                    conversation_history=conversation_history,
-                    task_id=effective_task_id,
-                )
-                usage = {
-                    "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
-                    "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
-                    "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
-                }
-                # Include the effective session ID in the result so callers
-                # (e.g. X-Hermes-Session-Id header) can track compression-
-                # triggered session rotations. (#16938)
-                _eff_sid = getattr(agent, "session_id", session_id)
-                if isinstance(_eff_sid, str) and _eff_sid:
-                    result["session_id"] = _eff_sid
-                return result, usage
+                # Bind the routed agent profile inside the executor thread so
+                # path getters (get_hermes_home, skills_dir, …) AND credential
+                # reads (get_secret via credential_pool) resolve to this agent.
+                # Home + secret scope together; None is a no-op.
+                with _use_profile_and_secret_scope(agent_profile):
+                    agent = self._create_agent(
+                        ephemeral_system_prompt=ephemeral_system_prompt,
+                        session_id=session_id,
+                        stream_delta_callback=stream_delta_callback,
+                        tool_progress_callback=tool_progress_callback,
+                        tool_start_callback=tool_start_callback,
+                        tool_complete_callback=tool_complete_callback,
+                        gateway_session_key=gateway_session_key,
+                        route=route,
+                    )
+                    if agent_ref is not None:
+                        agent_ref[0] = agent
+                    effective_task_id = session_id or str(uuid.uuid4())
+                    result = agent.run_conversation(
+                        user_message=user_message,
+                        conversation_history=conversation_history,
+                        task_id=effective_task_id,
+                    )
+                    usage = {
+                        "input_tokens": getattr(agent, "session_prompt_tokens", 0) or 0,
+                        "output_tokens": getattr(agent, "session_completion_tokens", 0) or 0,
+                        "total_tokens": getattr(agent, "session_total_tokens", 0) or 0,
+                    }
+                    # Include the effective session ID in the result so callers
+                    # (e.g. X-Hermes-Session-Id header) can track compression-
+                    # triggered session rotations. (#16938)
+                    _eff_sid = getattr(agent, "session_id", session_id)
+                    if isinstance(_eff_sid, str) and _eff_sid:
+                        result["session_id"] = _eff_sid
+                    return result, usage
             finally:
                 clear_session_vars(tokens)
 
@@ -4348,6 +4546,10 @@ class APIServerAdapter(BasePlatformAdapter):
         gateway_session_key, key_err = self._parse_session_key_header(request)
         if key_err is not None:
             return key_err
+
+        # Resolve the routed agent profile from X-Hermes-Chat-Id headers
+        # (see _resolve_agent_profile).  No header → default_agent.
+        agent_profile, _agent_id = self._resolve_agent_profile(request)
 
         # Enforce concurrency limit (shared across all agent-serving
         # endpoints; configurable via gateway.api_server.max_concurrent_runs).
@@ -4468,6 +4670,11 @@ class APIServerAdapter(BasePlatformAdapter):
         async def _run_and_close():
             try:
                 self._set_run_status(run_id, "running")
+                # Upstream early-cancel guard: if the client already asked to
+                # stop this run before it started, emit run.cancelled and bail
+                # before spinning up an agent. Agent creation itself now lives
+                # inside _run_sync (below) so it can run under the routed agent
+                # profile in the executor thread.
                 if run_id in self._stopping_run_ids:
                     _put_event_if_active({
                         "event": "run.cancelled",
@@ -4480,15 +4687,6 @@ class APIServerAdapter(BasePlatformAdapter):
                         last_event="run.cancelled",
                     )
                     return
-                agent = self._create_agent(
-                    ephemeral_system_prompt=ephemeral_system_prompt,
-                    session_id=session_id,
-                    stream_delta_callback=_text_cb,
-                    tool_progress_callback=event_cb,
-                    gateway_session_key=gateway_session_key,
-                    route=route,
-                )
-                self._active_run_agents[run_id] = agent
 
                 def _approval_notify(approval_data: Dict[str, Any]) -> None:
                     event = dict(approval_data or {})
@@ -4540,11 +4738,25 @@ class APIServerAdapter(BasePlatformAdapter):
                             session_key=approval_session_key,
                         )
                         register_gateway_notify(approval_session_key, _approval_notify)
-                        r = agent.run_conversation(
-                            user_message=user_message,
-                            conversation_history=conversation_history,
-                            task_id=effective_task_id,
-                        )
+                        # Bind the routed agent profile (home + fail-closed secret
+                        # scope) inside the executor thread — asyncio's default
+                        # executor does not copy ContextVars.  Construction and
+                        # execution share one guard, matching _run_agent.
+                        with _use_profile_and_secret_scope(agent_profile):
+                            agent = self._create_agent(
+                                ephemeral_system_prompt=ephemeral_system_prompt,
+                                session_id=session_id,
+                                stream_delta_callback=_text_cb,
+                                tool_progress_callback=event_cb,
+                                gateway_session_key=gateway_session_key,
+                                route=route,
+                            )
+                            self._active_run_agents[run_id] = agent
+                            r = agent.run_conversation(
+                                user_message=user_message,
+                                conversation_history=conversation_history,
+                                task_id=effective_task_id,
+                            )
                     finally:
                         try:
                             unregister_gateway_notify(approval_session_key)
