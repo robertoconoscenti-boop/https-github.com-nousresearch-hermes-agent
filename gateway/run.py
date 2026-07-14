@@ -14442,13 +14442,21 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
         reply_to_message_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """Build the metadata dict platforms need for thread-aware replies."""
-        return self._thread_metadata_for_target(
+        metadata = self._thread_metadata_for_target(
             getattr(source, "platform", None),
             getattr(source, "chat_id", None),
             getattr(source, "thread_id", None),
             chat_type=getattr(source, "chat_type", None),
             reply_to_message_id=reply_to_message_id or getattr(source, "message_id", None),
         )
+        # Secretary Mode: propagate business_connection_id so the Telegram
+        # adapter's send() routes the reply as the business owner.
+        biz_conn_id = getattr(source, "business_connection_id", None)
+        if biz_conn_id:
+            if metadata is None:
+                metadata = {}
+            metadata["business_connection_id"] = biz_conn_id
+        return metadata
 
     def _thread_metadata_for_target(
         self,

@@ -549,6 +549,11 @@ class TelegramAdapter(BasePlatformAdapter):
             min_value=1.0,
             max_value=300.0,
         )
+        # Secretary Mode: tracks active business connections by ID. Keyed by
+        # connection_id, value is {can_reply, user_chat_id}. Updated by the
+        # BusinessConnection lifecycle handler when the owner connects,
+        # disconnects, or edits the bot's settings in Chat Automation.
+        self._business_connections: Dict[str, dict] = {}
         # Buffer rapid/album photo updates so Telegram image bursts are handled
         # as a single MessageEvent instead of self-interrupting multiple turns.
         self._media_batch_delay_seconds = env_float("HERMES_TELEGRAM_MEDIA_BATCH_DELAY_SECONDS", 0.8)
@@ -848,6 +853,15 @@ class TelegramAdapter(BasePlatformAdapter):
         context-aware decision the runner would make. Unknown DMs with no
         allowlist still pass through so the normal pairing flow can run.
         """
+        # Secretary Mode: messages carrying a business_connection_id are
+        # pre-authorized by the owner connecting the bot via Chat Automation.
+        # The external client's user ID will never be in the allowlist, but
+        # the owner has explicitly scoped which chats the bot sees. The
+        # business_connection_id is set by Telegram server-side and cannot
+        # be spoofed by the client.
+        if getattr(message, "business_connection_id", None):
+            return True
+
         source = self._source_from_message_for_auth(message)
         user_id = source.user_id
         # No identity at all → genuine group service message (pin, delete,
@@ -3201,6 +3215,15 @@ class TelegramAdapter(BasePlatformAdapter):
             ))
             # Handle inline keyboard button callbacks (update prompts)
             self._app.add_handler(CallbackQueryHandler(self._handle_callback_query))
+
+            # Secretary Mode: handle BusinessConnection lifecycle updates
+            # (connect/disconnect/settings changes). These arrive as
+            # update.business_connection, not as message updates.
+            from telegram.ext import TypeHandler
+            self._app.add_handler(
+                TypeHandler(Update, self._handle_business_connection),
+                group=-1,  # run before message handlers
+            )
             
             # Start polling — retry initialize() for transient TLS resets.
             # Each attempt is capped by _init_timeout so a single unreachable
@@ -3685,6 +3708,15 @@ class TelegramAdapter(BasePlatformAdapter):
                     thread_kwargs["message_thread_id"] = None
                 effective_thread_id = thread_kwargs.get("message_thread_id")
 
+                # Secretary Mode: pass business_connection_id so the message
+                # is sent as the business owner's personal account, not as
+                # the bot. Extracted from metadata (set by the gateway from
+                # the session source).
+                business_conn_id = (metadata or {}).get("business_connection_id")
+                business_kwargs = {}
+                if business_conn_id:
+                    business_kwargs["business_connection_id"] = business_conn_id
+
                 msg = None
                 for _send_attempt in range(3):
                     try:
@@ -3696,6 +3728,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                 parse_mode=ParseMode.MARKDOWN_V2,
                                 reply_to_message_id=reply_to_id,
                                 **thread_kwargs,
+                                **business_kwargs,
                                 **self._link_preview_kwargs(),
                                 **self._notification_kwargs(metadata),
                             )
@@ -3710,6 +3743,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     parse_mode=None,
                                     reply_to_message_id=reply_to_id,
                                     **thread_kwargs,
+                                    **business_kwargs,
                                     **self._link_preview_kwargs(),
                                     **self._notification_kwargs(metadata),
                                 )
@@ -5319,6 +5353,36 @@ class TelegramAdapter(BasePlatformAdapter):
             )
         except Exception:
             pass
+
+    async def _handle_business_connection(
+        self, update: Update, context: ContextTypes.DEFAULT_TYPE
+    ) -> None:
+        """Handle BusinessConnection updates (Secretary Mode lifecycle).
+
+        Fired when the owner connects/disconnects the bot via Chat Automation,
+        or edits the connection settings. We track active connections so we
+        know whether we have reply permission (can_reply) for each.
+        """
+        conn = getattr(update, "business_connection", None)
+        if conn is None:
+            return
+
+        conn_id = getattr(conn, "id", None)
+        if conn_id is None:
+            return
+
+        if getattr(conn, "is_enabled", False):
+            self._business_connections[conn_id] = {
+                "can_reply": getattr(conn, "can_reply", False),
+                "user_chat_id": getattr(conn, "user_chat_id", None),
+            }
+            logger.info(
+                "[Telegram] Business connection active: id=%s can_reply=%s",
+                conn_id, getattr(conn, "can_reply", False),
+            )
+        else:
+            self._business_connections.pop(conn_id, None)
+            logger.info("[Telegram] Business connection removed: id=%s", conn_id)
 
     async def _handle_callback_query(
         self, update: "Update", context: "ContextTypes.DEFAULT_TYPE"
@@ -7348,6 +7412,8 @@ class TelegramAdapter(BasePlatformAdapter):
             return
         try:
             event = event or self._build_message_event(message, msg_type, update_id=update_id)
+            if event is None:
+                return
             shared_source = self._telegram_group_observe_shared_source(event.source)
             session_entry = store.get_or_create_session(shared_source)
             entry = {
@@ -7535,6 +7601,8 @@ class TelegramAdapter(BasePlatformAdapter):
         await self._ensure_forum_commands(update.message)
 
         event = self._build_message_event(msg, MessageType.TEXT, update_id=update.update_id)
+        if event is None:
+            return
         event.text = self._clean_bot_trigger_text(event.text)
         await self._cache_replied_media(msg, event)
         event = self._apply_telegram_group_observe_attribution(event)
@@ -7557,6 +7625,8 @@ class TelegramAdapter(BasePlatformAdapter):
         await self._ensure_forum_commands(msg)
 
         event = self._build_message_event(msg, MessageType.COMMAND, update_id=update.update_id)
+        if event is None:
+            return
         event.text = self._clean_bot_trigger_text(event.text)
         await self._cache_replied_media(msg, event)
         event = self._apply_telegram_group_observe_attribution(event)
@@ -7605,6 +7675,8 @@ class TelegramAdapter(BasePlatformAdapter):
         parts.append("Ask what they'd like to find nearby (restaurants, cafes, etc.) and any preferences.")
 
         event = self._build_message_event(msg, MessageType.LOCATION, update_id=update.update_id)
+        if event is None:
+            return
         event.text = "\n".join(parts)
         event = self._apply_telegram_group_observe_attribution(event)
         await self.handle_message(event)
@@ -7782,6 +7854,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 _m = update.message
                 _observe_type = self._media_message_type(_m)
                 _event = self._build_message_event(_m, _observe_type, update_id=update.update_id)
+                if _event is None:
+                    return
                 if _m.caption:
                     _event.text = self._clean_bot_trigger_text(_m.caption)
                 await self._cache_observed_media(_m, _event)
@@ -7795,6 +7869,8 @@ class TelegramAdapter(BasePlatformAdapter):
         msg_type = self._media_message_type(msg)
 
         event = self._build_message_event(msg, msg_type, update_id=update.update_id)
+        if event is None:
+            return
         
         # Add caption as text
         if msg.caption:
@@ -8334,14 +8410,31 @@ class TelegramAdapter(BasePlatformAdapter):
         message: Message,
         msg_type: MessageType,
         update_id: Optional[int] = None,
-    ) -> MessageEvent:
+    ) -> Optional[MessageEvent]:
         """Build a MessageEvent from a Telegram message.
 
         ``update_id`` is the ``Update.update_id`` from PTB; passing it through
         lets ``/restart`` record the triggering offset so the new gateway
         process can advance past it (prevents ``/restart`` being re-delivered
         when PTB's graceful-shutdown ACK fails).
+
+        Returns ``None`` for bot-echo business messages (the bot's own sends
+        relayed back as ``business_message`` updates) so callers can skip
+        enqueue without duplicating the classification at every call site
+        (#42400).
         """
+        # Secretary Mode: skip bot-echo business messages (#42400).
+        # When the bot sends via business_connection, Telegram relays the
+        # message back as a business_message with sender_business_bot set.
+        # Without this guard the gateway re-processes its own output.
+        if getattr(message, "business_connection_id", None):
+            if getattr(message, "sender_business_bot", None) is not None:
+                logger.debug(
+                    "[Telegram] Skipping bot-echo business message %s",
+                    getattr(message, "message_id", None),
+                )
+                return None
+
         chat = message.chat
         user = message.from_user
         
@@ -8414,6 +8507,10 @@ class TelegramAdapter(BasePlatformAdapter):
                     break
 
         # Build source
+        # Extract business_connection_id for Secretary Mode messages.
+        # Present on business_message updates; None for normal messages.
+        business_conn_id = getattr(message, "business_connection_id", None)
+
         source = self.build_source(
             chat_id=str(chat.id),
             chat_name=chat.title or (chat.full_name if hasattr(chat, "full_name") else None),
@@ -8436,6 +8533,7 @@ class TelegramAdapter(BasePlatformAdapter):
             chat_topic=chat_topic,
             message_id=str(message.message_id),
             is_bot=bool(getattr(user, "is_bot", False)) if user else False,
+            business_connection_id=business_conn_id,
         )
         
         # Extract reply context if this message is a reply.
