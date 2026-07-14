@@ -637,18 +637,29 @@ def _wrap_command_with_watchdog(command: str, args: list) -> tuple[str, list]:
         return command, args
     try:
         my_pid = os.getpid()
-        try:
+        # Read the raw starttime field (clock ticks since boot) from
+        # /proc/<pid>/stat. This is stable across reads — unlike
+        # psutil.Process(pid).create_time(), which drifts on WSL2 because
+        # psutil derives it from time.time() - /proc/uptime and the latter
+        # jitters by ~1-2s. The watchdog's _is_orphaned() compares against
+        # this value, so it MUST be in the same unit (ticks). Falls back to
+        # psutil create_time() only on non-Linux where /proc is absent.
+        # Lazy import avoids a circular load (watchdog imports nothing from
+        # here, but keeping it local makes the dependency obvious).
+        from tools.mcp_stdio_watchdog import _read_proc_starttime
+        starttime = _read_proc_starttime(my_pid)
+        if starttime is not None:
+            parent_start_time = float(starttime)
+        else:
             import psutil
-            create_time = psutil.Process(my_pid).create_time()
-        except ImportError:
-            create_time = time.time()
+            parent_start_time = psutil.Process(my_pid).create_time()
     except Exception:
         # Never let watchdog bookkeeping failure block a real MCP connection.
         return command, args
     watchdog_args = [
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "mcp_stdio_watchdog.py"),
         "--ppid", str(my_pid),
-        "--create-time", repr(create_time),
+        "--create-time", repr(parent_start_time),
         "--",
         command,
         *args,
