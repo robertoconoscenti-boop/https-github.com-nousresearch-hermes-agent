@@ -8043,8 +8043,7 @@ def _default_spawn(
     if worker_toolsets:
         cmd.extend(["--toolsets", ",".join(worker_toolsets)])
     cmd.extend([
-        "chat",
-        "-q", prompt,
+        "-z", prompt,
     ])
     if task.goal_mode:
         # Goal-mode workers must take the fully-quiet single-query path:
