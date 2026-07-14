@@ -2,7 +2,12 @@ import assert from 'node:assert/strict'
 
 import { test } from 'vitest'
 
-import { dashboardFallbackArgs, serveBackendArgs, sourceDeclaresServe } from './backend-command'
+import {
+  DESKTOP_EMBEDDED_BACKEND_ARG,
+  dashboardFallbackArgs,
+  serveBackendArgs,
+  sourceDeclaresServe
+} from './backend-command'
 
 test('serveBackendArgs builds a headless serve invocation', () => {
   assert.deepEqual(serveBackendArgs(), ['serve', '--host', '127.0.0.1', '--port', '0'])
@@ -33,6 +38,29 @@ test('dashboardFallbackArgs preserves a --profile flag ahead of serve', () => {
     'hermes_cli.main',
     '--profile',
     'worker',
+    'dashboard',
+    '--no-open',
+    '--host',
+    '127.0.0.1',
+    '--port',
+    '0'
+  ])
+})
+
+test('dashboardFallbackArgs strips the desktop embedded marker for old runtimes', () => {
+  const serve = [
+    '-m',
+    'hermes_cli.main',
+    'serve',
+    DESKTOP_EMBEDDED_BACKEND_ARG,
+    '--host',
+    '127.0.0.1',
+    '--port',
+    '0'
+  ]
+  assert.deepEqual(dashboardFallbackArgs(serve), [
+    '-m',
+    'hermes_cli.main',
     'dashboard',
     '--no-open',
     '--host',
