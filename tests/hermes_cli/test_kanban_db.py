@@ -1992,6 +1992,7 @@ def test_respawn_guard_blocker_auth_on_authorization_error(kanban_home):
     [
         # Exact strings from the worker logs in #41805 (hard usage-limit /
         # quota / billing 429s that previously slipped past the blocker regex).
+        "The usage limit has been reached",
         "HTTP 429: The usage limit has been reached",
         "HTTP 429: Usage limit reached for 5 hour. Your limit will reset at "
         "2026-05-30 22:00:45",

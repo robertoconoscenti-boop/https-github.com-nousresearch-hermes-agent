@@ -181,6 +181,7 @@ _USAGE_LIMIT_TRANSIENT_SIGNALS = [
     "retry",
     "resets at",
     "reset at",
+    "resets in",
     "reset in",
     "wait",
     "requests remaining",

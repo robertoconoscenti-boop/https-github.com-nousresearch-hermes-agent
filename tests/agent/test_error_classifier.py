@@ -353,6 +353,16 @@ class TestClassifyApiError:
         assert result.reason == FailoverReason.rate_limit
         assert result.retryable is True
 
+    def test_429_usage_limit_resets_in_stays_rate_limit(self):
+        """Plural ``resets in`` also proves a quota is time-windowed."""
+        e = MockAPIError(
+            "HTTP 429: Usage limit reached. Quota resets in 24 hours.",
+            status_code=429,
+        )
+        result = classify_api_error(e)
+        assert result.reason == FailoverReason.rate_limit
+        assert result.retryable is True
+
     def test_403_plan_entitlement_billing(self):
         e = MockAPIError("This plan does not include the requested model", status_code=403)
         result = classify_api_error(e)
