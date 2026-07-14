@@ -2971,22 +2971,30 @@ This compaction should PRIORITISE preserving all information related to the focu
         self._last_aux_model_failure_model = None
         self._last_compress_aborted = False
         self._last_compression_made_progress = False
-        # NOTE: do NOT reset _last_summary_auth_failure or
-        # _last_summary_network_failure here.  These flags are set by
-        # _generate_summary() on a terminal failure and are already cleared on
-        # a successful summary.  Resetting them eagerly defeats the cooldown
-        # protection: _generate_summary() returns None from the cooldown
-        # early-return without re-asserting these flags, so the abort guard
-        # below would see False and fall through to the destructive
-        # static-fallback — the exact data-loss #29559 describes.  Letting them
-        # persist across compress() calls is safe because a successful summary
-        # always clears both.
 
         # Manual /compress (force=True) bypasses the failure cooldown so the
         # user can retry immediately after an auto-compress abort.  Without
         # this, /compress would silently no-op for 30-60s after a failure.
         if force:
             self._clear_compression_failure_cooldown()
+
+        # Clear the per-compression auth / network failure flags so a
+        # transient error on a previous call does not permanently block all
+        # future compression attempts — the block is scoped to one failure
+        # episode, not the session lifetime.  BUT only clear them once the
+        # failure cooldown has EXPIRED (force=True clears it just above).
+        # While the cooldown is still active a re-entrant compress() would
+        # short-circuit inside _generate_summary()'s cooldown early-return,
+        # which returns None WITHOUT re-asserting these flags; clearing them
+        # here would then let the abort guard below see False and fall
+        # through to the destructive static-fallback, dropping the middle
+        # window (the #29559 / #25585 data-loss regression).  Preserving the
+        # flags for the duration of the cooldown keeps the second attempt on
+        # the abort path; once the cooldown lapses a fresh attempt — or a
+        # since-fixed credential — is no longer blocked.
+        if time.monotonic() >= self._summary_failure_cooldown_until:
+            self._last_summary_auth_failure = False
+            self._last_summary_network_failure = False
         n_messages = len(messages)
         # Only need head + 3 tail messages minimum (token budget decides the real tail size)
         _min_for_compress = self._protect_head_size(messages) + 3 + 1
