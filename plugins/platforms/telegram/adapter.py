@@ -4570,6 +4570,7 @@ class TelegramAdapter(BasePlatformAdapter):
         metadata: Optional[Dict[str, Any]] = None,
         allow_permanent: bool = True,
         smart_denied: bool = False,
+            **kwargs: Any,
     ) -> SendResult:
         """Send an inline-keyboard approval prompt with interactive buttons.
 
