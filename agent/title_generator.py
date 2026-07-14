@@ -5,6 +5,7 @@ adds latency to the user-facing reply.
 """
 
 import logging
+import re
 import threading
 from typing import Callable, Optional
 
@@ -31,6 +32,18 @@ _TITLE_PROMPT_PINNED_LANGUAGE = (
     "following exchange. The title should capture the main topic or intent. "
     "Write the title in {language}. "
     "Return ONLY the title text, nothing else. No quotes, no punctuation at the end, no prefixes."
+)
+
+# Strip a leading <workspace_context .../> or <workspace_context ...>...</workspace_context>
+# block from the user message before title generation. The block is machine-injected
+# metadata (see #63478) — if the LLM sees it, it can produce a session title like
+# "<workspace_context active...>" instead of the user's actual prompt. Only strips
+# at the very start of the message (after leading whitespace) so user-written
+# text that happens to mention workspace_context mid-message is preserved.
+_WORKSPACE_CONTEXT_RE = re.compile(
+    r"^\s*<workspace_context\b[^>]*/>\s*"           # self-closing at start
+    r"|^\s*<workspace_context\b[^>]*>.*?</workspace_context>\s*",  # paired tags at start
+    re.DOTALL,
 )
 
 
@@ -66,7 +79,12 @@ def generate_title(
     ``AIAgent._emit_auxiliary_failure`` so the user sees a warning instead
     of silently accumulating untitled sessions.
     """
-    # Truncate long messages to keep the request small
+    # Truncate long messages to keep the request small.
+    # Strip leading <workspace_context .../> metadata block first so the LLM
+    # doesn't see it (#63478) — this would otherwise produce session titles
+    # like "<workspace_context active='true'...>" instead of the user's prompt.
+    if user_message:
+        user_message = _WORKSPACE_CONTEXT_RE.sub("", user_message, count=1)
     user_snippet = user_message[:500] if user_message else ""
     assistant_snippet = assistant_response[:500] if assistant_response else ""
 
