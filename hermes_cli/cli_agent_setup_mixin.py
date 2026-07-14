@@ -79,6 +79,7 @@ class CLIAgentSetupMixin:
         base_url = runtime.get("base_url")
         resolved_provider = runtime.get("provider", "openrouter")
         resolved_api_mode = runtime.get("api_mode", self.api_mode)
+        resolved_responses_transport = runtime.get("responses_transport", "sse")
         resolved_acp_command = runtime.get("command")
         resolved_acp_args = list(runtime.get("args") or [])
         resolved_credential_pool = runtime.get("credential_pool")
@@ -115,11 +116,13 @@ class CLIAgentSetupMixin:
         routing_changed = (
             resolved_provider != self.provider
             or resolved_api_mode != self.api_mode
+            or resolved_responses_transport != self.responses_transport
             or resolved_acp_command != self.acp_command
             or resolved_acp_args != self.acp_args
         )
         self.provider = resolved_provider
         self.api_mode = resolved_api_mode
+        self.responses_transport = resolved_responses_transport
         self.acp_command = resolved_acp_command
         self.acp_args = resolved_acp_args
         self._credential_pool = resolved_credential_pool
@@ -186,6 +189,7 @@ class CLIAgentSetupMixin:
             "base_url": self.base_url,
             "provider": self.provider,
             "api_mode": self.api_mode,
+            "responses_transport": self.responses_transport,
             "command": self.acp_command,
             "args": list(self.acp_args or []),
             "credential_pool": getattr(self, "_credential_pool", None),
@@ -198,6 +202,7 @@ class CLIAgentSetupMixin:
                 runtime["provider"],
                 runtime["base_url"],
                 runtime["api_mode"],
+                runtime["responses_transport"],
                 runtime["command"],
                 tuple(runtime["args"]),
             ),
@@ -335,6 +340,7 @@ class CLIAgentSetupMixin:
                 "base_url": self.base_url,
                 "provider": self.provider,
                 "api_mode": self.api_mode,
+                "responses_transport": self.responses_transport,
                 "command": self.acp_command,
                 "args": list(self.acp_args or []),
                 "credential_pool": getattr(self, "_credential_pool", None),
@@ -346,6 +352,7 @@ class CLIAgentSetupMixin:
                 base_url=runtime.get("base_url"),
                 provider=runtime.get("provider"),
                 api_mode=runtime.get("api_mode"),
+                responses_transport=runtime.get("responses_transport", "sse"),
                 acp_command=runtime.get("command"),
                 acp_args=runtime.get("args"),
                 credential_pool=runtime.get("credential_pool"),
@@ -421,6 +428,7 @@ class CLIAgentSetupMixin:
                 runtime.get("provider"),
                 runtime.get("base_url"),
                 runtime.get("api_mode"),
+                runtime.get("responses_transport", "sse"),
                 runtime.get("command"),
                 tuple(runtime.get("args") or ()),
             )
