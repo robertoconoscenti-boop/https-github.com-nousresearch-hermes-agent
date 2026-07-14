@@ -881,27 +881,27 @@ class TestWhisperHallucinationFilter:
 # ============================================================================
 
 class TestPlayAudioFile:
-    def test_play_wav_via_sounddevice(self, monkeypatch, sample_wav):
-        np = pytest.importorskip("numpy")
+    def test_play_wav_via_system_player(self, monkeypatch, sample_wav):
+        mock_proc = MagicMock()
+        mock_proc.poll.return_value = 0
+        mock_proc.wait.return_value = 0
 
-        mock_sd_obj = MagicMock()
-        # Simulate stream completing immediately (get_stream().active = False)
-        mock_stream = MagicMock()
-        mock_stream.active = False
-        mock_sd_obj.get_stream.return_value = mock_stream
+        popen_calls = []
 
-        def _fake_import():
-            return mock_sd_obj, np
+        def fake_popen(cmd, **kwargs):
+            popen_calls.append(cmd)
+            return mock_proc
 
-        monkeypatch.setattr("tools.voice_mode._import_audio", _fake_import)
+        monkeypatch.setattr("subprocess.Popen", fake_popen)
+        monkeypatch.setattr("shutil.which", lambda exe: f"/usr/bin/{exe}")
 
         from tools.voice_mode import play_audio_file
 
         result = play_audio_file(sample_wav)
 
         assert result is True
-        mock_sd_obj.play.assert_called_once()
-        mock_sd_obj.stop.assert_called_once()
+        assert len(popen_calls) == 1
+        assert sample_wav in popen_calls[0]
 
     def test_returns_false_when_no_player(self, monkeypatch, sample_wav):
         def _fail_import():
@@ -914,11 +914,142 @@ class TestPlayAudioFile:
         result = play_audio_file(sample_wav)
         assert result is False
 
+    def test_windows_wav_uses_sounddevice(self, monkeypatch, sample_wav):
+        """Windows retains its bundled WAV playback path without ffplay."""
+        np = pytest.importorskip("numpy")
+        mock_sd = MagicMock()
+        mock_sd.get_stream.return_value.active = False
+
+        monkeypatch.setattr("tools.voice_mode.platform.system", lambda: "Windows")
+        monkeypatch.setattr("tools.voice_mode._import_audio", lambda: (mock_sd, np))
+        monkeypatch.setattr(
+            "tools.voice_mode.shutil.which",
+            lambda _exe: pytest.fail("Windows WAV playback should not require ffplay"),
+        )
+
+        from tools.voice_mode import play_audio_file
+
+        assert play_audio_file(sample_wav) is True
+        mock_sd.play.assert_called_once()
+        mock_sd.stop.assert_called_once()
+
     def test_returns_false_for_missing_file(self):
         from tools.voice_mode import play_audio_file
 
         result = play_audio_file("/nonexistent/file.wav")
         assert result is False
+
+
+# ============================================================================
+# stream_tts_to_speaker
+# ============================================================================
+
+class TestStreamTtsToSpeakerPlayback:
+    """Cover the platform-specific streaming output routes."""
+
+    @staticmethod
+    def _run_stream(monkeypatch, client):
+        import queue
+        import threading
+
+        from tools import tts_tool
+
+        monkeypatch.setattr(tts_tool, "get_env_value", lambda _name: "test-key")
+        monkeypatch.setattr(tts_tool, "_load_tts_config", lambda: {})
+        monkeypatch.setattr(
+            tts_tool,
+            "_import_elevenlabs",
+            lambda: lambda **_kwargs: client,
+        )
+
+        text_queue = queue.Queue()
+        text_queue.put("This sentence is long enough to stream. ")
+        text_queue.put(None)
+        done_event = threading.Event()
+        tts_tool.stream_tts_to_speaker(text_queue, threading.Event(), done_event)
+        assert done_event.is_set()
+
+    def test_ffplay_streams_pcm_with_hidden_windows_console(self, monkeypatch):
+        """ffplay receives PCM, console-hiding flags, and clean shutdown."""
+        from tools import tts_tool
+
+        client = MagicMock()
+        client.text_to_speech.convert.return_value = [b"\x00\x00", b"\x01\x00"]
+        process = MagicMock()
+        process.stdin = MagicMock()
+        popen = MagicMock(return_value=process)
+
+        monkeypatch.setattr(tts_tool.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(tts_tool.shutil, "which", lambda _name: "/mock/ffplay")
+        monkeypatch.setattr(tts_tool.subprocess, "Popen", popen)
+        monkeypatch.setattr(tts_tool, "windows_hide_flags", lambda: 123)
+
+        self._run_stream(monkeypatch, client)
+
+        assert process.stdin.write.call_count == 2
+        assert process.stdin.flush.call_count == 2
+        process.stdin.close.assert_called_once()
+        process.wait.assert_called_once_with(timeout=5)
+        assert popen.call_args.kwargs["creationflags"] == 123
+
+    def test_ffplay_broken_pipe_still_cleans_up(self, monkeypatch):
+        """A stopped ffplay process does not prevent completion or cleanup."""
+        from tools import tts_tool
+
+        client = MagicMock()
+        client.text_to_speech.convert.return_value = [b"\x00\x00"]
+        process = MagicMock()
+        process.stdin.write.side_effect = BrokenPipeError
+
+        monkeypatch.setattr(tts_tool.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(tts_tool.shutil, "which", lambda _name: "/mock/ffplay")
+        monkeypatch.setattr(tts_tool.subprocess, "Popen", lambda *_args, **_kwargs: process)
+
+        self._run_stream(monkeypatch, client)
+
+        process.stdin.close.assert_called_once()
+        process.wait.assert_called_once_with(timeout=5)
+
+    def test_missing_ffplay_falls_back_to_tempfile_playback(self, monkeypatch):
+        """Streaming audio remains playable when ffplay is unavailable."""
+        from tools import tts_tool
+        from tools import voice_mode
+
+        client = MagicMock()
+        client.text_to_speech.convert.return_value = [b"\x00\x00"]
+        play_audio_file = MagicMock(return_value=True)
+
+        monkeypatch.setattr(tts_tool.platform, "system", lambda: "Darwin")
+        monkeypatch.setattr(tts_tool.shutil, "which", lambda _name: None)
+        monkeypatch.setattr(voice_mode, "play_audio_file", play_audio_file)
+
+        self._run_stream(monkeypatch, client)
+
+        play_audio_file.assert_called_once()
+
+    def test_windows_stream_uses_sounddevice_without_ffplay(self, monkeypatch):
+        """Windows keeps its supported sounddevice streaming route."""
+        pytest.importorskip("numpy")
+        from tools import tts_tool
+
+        client = MagicMock()
+        client.text_to_speech.convert.return_value = [b"\x00\x00"]
+        output_stream = MagicMock()
+
+        monkeypatch.setattr(tts_tool.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(tts_tool, "_import_sounddevice", lambda: MagicMock(OutputStream=lambda **_kwargs: output_stream))
+        monkeypatch.setattr(
+            tts_tool.shutil,
+            "which",
+            lambda _name: pytest.fail("Windows streaming should not require ffplay"),
+        )
+
+        self._run_stream(monkeypatch, client)
+
+        output_stream.start.assert_called_once()
+        output_stream.write.assert_called_once()
+        output_stream.stop.assert_called_once()
+        output_stream.close.assert_called_once()
 
 
 # ============================================================================
@@ -977,36 +1108,46 @@ class TestCleanupTempRecordings:
 # ============================================================================
 
 class TestPlayBeep:
-    def test_beep_calls_sounddevice_play(self, mock_sd):
-        np = pytest.importorskip("numpy")
+    def test_beep_calls_play_audio_file(self, monkeypatch, tmp_path):
+        pytest.importorskip("numpy")
+
+        called_with = []
+
+        def fake_play_audio_file(path):
+            called_with.append(path)
+            return True
+
+        monkeypatch.setattr("tools.voice_mode.play_audio_file", fake_play_audio_file)
+        monkeypatch.setattr("tools.voice_mode._TEMP_DIR", str(tmp_path))
 
         from tools.voice_mode import play_beep
-
-        # play_beep uses polling (get_stream) + sd.stop() instead of sd.wait()
-        mock_stream = MagicMock()
-        mock_stream.active = False
-        mock_sd.get_stream.return_value = mock_stream
 
         play_beep(frequency=880, duration=0.1, count=1)
 
-        mock_sd.play.assert_called_once()
-        mock_sd.stop.assert_called()
-        # Verify audio data is int16 numpy array
-        audio_arg = mock_sd.play.call_args[0][0]
-        assert audio_arg.dtype == np.int16
-        assert len(audio_arg) > 0
+        assert len(called_with) == 1
+        assert called_with[0].endswith(".wav")
 
-    def test_beep_double_produces_longer_audio(self, mock_sd):
-        np = pytest.importorskip("numpy")
+    def test_beep_double_produces_longer_audio(self, monkeypatch, tmp_path):
+        import wave
+        pytest.importorskip("numpy")
+
+        captured_frames = []
+
+        def fake_play_audio_file(path):
+            with wave.open(path, "rb") as wf:
+                captured_frames.append(wf.getnframes())
+            return True
+
+        monkeypatch.setattr("tools.voice_mode.play_audio_file", fake_play_audio_file)
+        monkeypatch.setattr("tools.voice_mode._TEMP_DIR", str(tmp_path))
 
         from tools.voice_mode import play_beep
 
+        play_beep(frequency=660, duration=0.1, count=1)
         play_beep(frequency=660, duration=0.1, count=2)
 
-        audio_arg = mock_sd.play.call_args[0][0]
-        single_beep_samples = int(16000 * 0.1)
-        # Double beep should be longer than a single beep
-        assert len(audio_arg) > single_beep_samples
+        # Double beep should produce a longer WAV than a single beep
+        assert captured_frames[1] > captured_frames[0]
 
     def test_beep_noop_without_audio(self, monkeypatch):
         def _fail_import():
@@ -1205,6 +1346,20 @@ class TestPlaybackInterrupt:
             vm._active_playback = None
 
         vm.stop_playback()
+
+    def test_windows_stop_playback_stops_sounddevice(self, monkeypatch):
+        """Windows sounddevice playback remains interruptible."""
+        import tools.voice_mode as vm
+
+        mock_sd = MagicMock()
+        monkeypatch.setattr(vm.platform, "system", lambda: "Windows")
+        monkeypatch.setattr(vm, "_import_audio", lambda: (mock_sd, MagicMock()))
+        with vm._playback_lock:
+            vm._active_playback = None
+
+        vm.stop_playback()
+
+        mock_sd.stop.assert_called_once()
 
     def test_play_audio_file_sets_active_playback(self, monkeypatch, sample_wav):
         import tools.voice_mode as vm
