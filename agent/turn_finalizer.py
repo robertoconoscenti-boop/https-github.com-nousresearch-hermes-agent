@@ -23,8 +23,144 @@ keep the exact logger name (``"agent.conversation_loop"``).
 from __future__ import annotations
 
 import os
+import re
 
 from agent.codex_responses_adapter import _summarize_user_message_for_log
+
+
+_KANBAN_FINAL_RESPONSE_BLOCK_MARKERS = (
+    "i can't",
+    "i cannot",
+    "cannot complete",
+    "couldn't complete",
+    "unable to complete",
+    "unable to proceed",
+    "need clarification",
+    "needs clarification",
+    "requires clarification",
+    "missing credentials",
+    "authentication failed",
+    "permission denied",
+    "traceback",
+    "unhandled exception",
+    "できません",
+    "できなかった",
+    "失敗",
+    "未完了",
+    "エラー",
+    "認証",
+    "権限",
+    "確認が必要",
+    "不明です",
+)
+
+
+def _kanban_final_response_should_block(final_response: str) -> bool:
+    """Heuristic for the kanban final-response fail-safe."""
+    text = (final_response or "").strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    return any(marker in lowered for marker in _KANBAN_FINAL_RESPONSE_BLOCK_MARKERS)
+
+
+def _kanban_summary_preview(final_response: str, *, limit: int = 500) -> str:
+    """Return a compact one-line summary suitable for Kanban run fields."""
+    preview = re.sub(r"\s+", " ", (final_response or "").strip())
+    if not preview:
+        return "worker returned an empty final response"
+    if len(preview) <= limit:
+        return preview
+    return preview[: limit - 1].rstrip() + "..."
+
+
+def _maybe_close_kanban_task_from_final_response(
+    final_response,
+    *,
+    effective_task_id,
+) -> None:
+    """Close a still-running Kanban worker task from ordinary final text.
+
+    Dispatcher-spawned workers are expected to end with ``kanban_complete`` or
+    ``kanban_block``. If a model returns ordinary final text instead, this
+    fail-safe converts that text into a terminal Kanban transition so the
+    dispatcher does not treat the clean process exit as a protocol violation.
+    The normal tool path remains authoritative: this helper first checks the DB
+    and no-ops unless the env task is still ``running`` for the current run.
+    """
+    kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+    if not kanban_task or final_response is None:
+        return
+
+    from agent.conversation_loop import logger
+
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        with _kb.connect() as conn:
+            task = _kb.get_task(conn, kanban_task)
+        if task is None or task.status != "running":
+            return
+        expected_run = os.environ.get("HERMES_KANBAN_RUN_ID")
+        if expected_run and task.current_run_id is not None:
+            try:
+                if int(expected_run) != int(task.current_run_id):
+                    return
+            except (TypeError, ValueError):
+                return
+    except Exception:
+        logger.warning(
+            "Failed to inspect kanban task %s before final-response fail-safe",
+            kanban_task,
+            exc_info=True,
+        )
+        return
+
+    summary = _kanban_summary_preview(final_response)
+    try:
+        import run_agent
+
+        if _kanban_final_response_should_block(final_response):
+            run_agent.handle_function_call(
+                "kanban_block",
+                {
+                    "task_id": kanban_task,
+                    "reason": (
+                        "error: worker returned final text without calling "
+                        f"kanban_complete/kanban_block: {summary}"
+                    ),
+                },
+                task_id=effective_task_id,
+            )
+            logger.info(
+                "kanban_block fail-safe called for task %s after ordinary final response",
+                kanban_task,
+            )
+        else:
+            run_agent.handle_function_call(
+                "kanban_complete",
+                {
+                    "task_id": kanban_task,
+                    "result": "success",
+                    "summary": summary,
+                    "metadata": {
+                        "auto_completed_by": "conversation_loop_final_response_failsafe",
+                        "reason": "worker_final_response_without_terminal_kanban_tool",
+                        "response_length": len(final_response),
+                    },
+                },
+                task_id=effective_task_id,
+            )
+            logger.info(
+                "kanban_complete fail-safe called for task %s after ordinary final response",
+                kanban_task,
+            )
+    except Exception:
+        logger.warning(
+            "Failed to close kanban task %s from final-response fail-safe",
+            kanban_task,
+            exc_info=True,
+        )
 
 
 def finalize_turn(
@@ -144,6 +280,11 @@ def finalize_turn(
                     _kanban_task,
                     exc_info=True,
                 )
+
+    _maybe_close_kanban_task_from_final_response(
+        final_response,
+        effective_task_id=effective_task_id,
+    )
 
     # Determine if conversation completed successfully
     normal_text_response = str(_turn_exit_reason).startswith("text_response(")
