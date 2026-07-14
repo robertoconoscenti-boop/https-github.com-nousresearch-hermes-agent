@@ -1153,11 +1153,12 @@ display:
   #         cleanup_progress: true
   cleanup_progress: false
 
-  # Gateway-only natural mid-turn assistant updates.
-  # When true, completed assistant status messages are sent as separate chat
-  # messages. This is independent of tool_progress and gateway streaming.
-  #   true:  Send mid-turn assistant updates as separate messages (default)
-  #   false: Only send the final response
+  # Natural mid-turn assistant updates (CLI and gateway).
+  # When true, mid-turn assistant commentary appears as inline frames in the
+  # CLI or as separate messages in chat platforms. This is independent of
+  # tool_progress, streaming, and final responses.
+  #   true:  Show intermediate assistant messages (default)
+  #   false: Only show the final response
   interim_assistant_messages: true
 
   # Gateway-only long-running status heartbeats.
