@@ -309,6 +309,7 @@ class TestConfig:
         assert provider._tags is None
         assert provider._observation_scopes is None
         assert provider._recall_tags is None
+        assert provider._recall_routes == {}
         # Default recall narrowed to observation-only; world/experience are
         # aggregate facts that often crowd out concrete-event signal during
         # auto-recall. Users opt back in via the recall_types config key.
@@ -320,6 +321,26 @@ class TestConfig:
     def test_recall_types_default_is_observation_only(self, provider):
         """Auto-recall must filter to observation by default."""
         assert provider._recall_types == ["observation"]
+
+    def test_config_schema_exposes_recall_routes(self, provider):
+        fields = {field["key"]: field for field in provider.get_config_schema()}
+        assert "recall_routes" in fields
+        assert "chat_ids" in fields["recall_routes"]["description"]
+
+    def test_recall_routes_accept_json_from_config_ui(self, provider_with_config):
+        p = provider_with_config(
+            recall_routes=json.dumps(
+                {"support": {"keywords": ["incident"], "tags": ["scope:support"]}}
+            )
+        )
+        assert p._recall_routes == {
+            "support": {"keywords": ["incident"], "tags": ["scope:support"]}
+        }
+
+    def test_invalid_recall_routes_json_disables_routing(self, provider_with_config):
+        p = provider_with_config(recall_routes="{not-json")
+        assert p._recall_routes == {}
+        assert p._select_recall_route("anything") is None
 
     def test_recall_types_explicit_list_overrides_default(self, provider_with_config):
         p = provider_with_config(recall_types=["world", "experience", "observation"])
@@ -709,6 +730,97 @@ class TestToolHandlers:
         assert call_kwargs["tags"] == ["tag1"]
         assert call_kwargs["tags_match"] == "all"
 
+    @pytest.mark.parametrize(
+        ("chat_id", "chat_name", "query", "expected_route"),
+        [
+            ("room-a", "Team B", "research incident", "by-id"),
+            ("unknown", "TEAM B", "research incident", "by-name"),
+            ("unknown", "unknown", "Research incident", "by-keyword"),
+        ],
+    )
+    def test_recall_route_signal_priority_matrix(
+        self, provider_with_config, chat_id, chat_name, query, expected_route
+    ):
+        p = provider_with_config(
+            recall_tags=["scope:global"],
+            recall_routes={
+                "by-keyword": {"keywords": ["research"], "tags": ["scope:research"]},
+                "by-name": {"chat_names": ["team b"], "tags": ["scope:team"]},
+                "by-id": {"chat_ids": ["room-a"], "tags": ["scope:room"]},
+            },
+        )
+        p._chat_id = chat_id
+        p._chat_name = chat_name
+
+        selected = p._select_recall_route(query)
+
+        assert selected is not None
+        assert selected[0] == expected_route
+
+    def test_recall_route_same_signal_uses_config_order(self, provider_with_config):
+        p = provider_with_config(
+            recall_routes={
+                "first": {"keywords": ["shared"], "tags": ["scope:first"]},
+                "second": {"keywords": ["shared"], "tags": ["scope:second"]},
+            }
+        )
+
+        selected = p._select_recall_route("shared context")
+
+        assert selected is not None
+        assert selected[0] == "first"
+
+    def test_recall_matching_route_overrides_global_positive_tags(self, provider_with_config):
+        p = provider_with_config(
+            recall_tags=["scope:global"],
+            recall_tags_match="all",
+            recall_routes={
+                "support": {
+                    "chat_ids": ["room-a"],
+                    "tags": ["scope:support", "kind:runbook"],
+                    "tags_match": "all_strict",
+                }
+            },
+        )
+        p._chat_id = "room-a"
+
+        p.handle_tool_call("hindsight_recall", {"query": "status"})
+
+        call_kwargs = p._client.arecall.call_args.kwargs
+        assert call_kwargs["tags"] == ["scope:support", "kind:runbook"]
+        assert call_kwargs["tags_match"] == "all_strict"
+
+    def test_recall_without_matching_route_preserves_global_tags(self, provider_with_config):
+        p = provider_with_config(
+            recall_tags=["scope:global"],
+            recall_tags_match="all",
+            recall_routes={
+                "support": {"chat_ids": ["room-a"], "tags": ["scope:support"]}
+            },
+        )
+        p._chat_id = "other-room"
+
+        p.handle_tool_call("hindsight_recall", {"query": "status"})
+
+        call_kwargs = p._client.arecall.call_args.kwargs
+        assert call_kwargs["tags"] == ["scope:global"]
+        assert call_kwargs["tags_match"] == "all"
+
+    def test_routed_recall_service_failure_remains_safe(self, provider_with_config):
+        p = provider_with_config(
+            recall_routes={
+                "support": {"keywords": ["incident"], "tags": ["scope:support"]}
+            }
+        )
+        p._client.arecall.side_effect = ConnectionError("service unavailable")
+
+        result = json.loads(
+            p.handle_tool_call("hindsight_recall", {"query": "incident status"})
+        )
+
+        assert "error" in result
+        assert "service unavailable" in result["error"]
+
     def test_recall_passes_types(self, provider_with_config):
         p = provider_with_config(recall_types=["world", "experience"])
         p.handle_tool_call("hindsight_recall", {"query": "test"})
@@ -854,6 +966,25 @@ class TestPrefetch:
         assert call_kwargs["tags"] == ["t1"]
         assert call_kwargs["tags_match"] == "all"
         assert call_kwargs["types"] == ["world"]
+
+    def test_queue_prefetch_uses_route_selected_from_full_query(self, provider_with_config):
+        p = provider_with_config(
+            recall_max_input_chars=10,
+            recall_tags=["scope:global"],
+            recall_routes={
+                "research": {
+                    "keywords": ["route-marker"],
+                    "tags": ["scope:research"],
+                }
+            },
+        )
+        p.queue_prefetch("prefix text route-marker")
+        if p._prefetch_thread:
+            p._prefetch_thread.join(timeout=5.0)
+
+        call_kwargs = p._client.arecall.call_args.kwargs
+        assert call_kwargs["query"] == "prefix tex"
+        assert call_kwargs["tags"] == ["scope:research"]
 
 
 # ---------------------------------------------------------------------------

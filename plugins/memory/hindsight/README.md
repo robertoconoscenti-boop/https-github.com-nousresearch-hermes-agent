@@ -75,8 +75,35 @@ Config file: `~/.hermes/hindsight/config.json`
 | `recall_prompt_preamble` | — | Custom preamble for recalled memories in context |
 | `recall_tags` | — | Tags to filter when searching memories |
 | `recall_tags_match` | `any` | Tag matching mode: `any` / `all` / `any_strict` / `all_strict` |
+| `recall_routes` | — | Optional named routes that override positive recall tags from context signals. Signal priority: exact `chat_ids`, exact case-insensitive `chat_names`, then case-insensitive query `keywords`; ties use config order. |
 | `recall_types` | `observation` | Fact types surfaced by recall (both auto-recall and the `hindsight_recall` tool). Comma-separated string or JSON list. **Default narrowed to `observation` only** (see "Behavior change" below). Set to `observation,world,experience` to also include raw facts. |
 | `auto_recall` | `true` | Automatically recall memories before each turn |
+
+Example (all values are illustrative):
+
+```json
+{
+  "recall_tags": ["scope:general"],
+  "recall_tags_match": "any",
+  "recall_routes": {
+    "support": {
+      "chat_ids": ["support-room-id"],
+      "chat_names": ["Support"],
+      "keywords": ["incident", "on-call"],
+      "tags": ["scope:support"],
+      "tags_match": "all_strict"
+    },
+    "research": {
+      "keywords": ["paper", "experiment"],
+      "tags": ["scope:research"]
+    }
+  }
+}
+```
+
+When no route matches, the existing `recall_tags` and `recall_tags_match`
+behavior is unchanged. A matching route changes only positive recall tags; it
+does not alter retention, fact types, result limits, or fallback behavior.
 
 > **Behavior change — `recall_types` defaults to `observation` only.**
 >
