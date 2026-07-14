@@ -460,7 +460,10 @@ export function DesktopController() {
     refreshProjectBranch
   })
 
+  const activeGatewayProfile = useStore($activeGatewayProfile)
+
   const { refreshCurrentModel, selectModel, updateModelOptionsCache } = useModelControls({
+    activeGatewayProfile,
     activeSessionId,
     queryClient,
     requestGateway
@@ -476,10 +479,11 @@ export function DesktopController() {
         <ModelMenuPanel
           gateway={gatewayRef.current || undefined}
           onSelectModel={selectModel}
+          profile={activeGatewayProfile}
           requestGateway={requestGateway}
         />
       ) : null,
-    [gatewayRef, gatewayState, requestGateway, selectModel]
+    [activeGatewayProfile, gatewayRef, gatewayState, requestGateway, selectModel]
   )
 
   useContextSuggestions({
@@ -582,6 +586,7 @@ export function DesktopController() {
   }, [activeSessionIdRef, busyRef, selectedStoredSessionIdRef, updateSessionState])
 
   const { handleGatewayEvent } = useMessageStream({
+    activeGatewayProfile,
     activeSessionIdRef,
     hydrateFromStoredSession,
     queryClient,
@@ -657,7 +662,6 @@ export function DesktopController() {
   // without this the statusbar keeps showing the previous profile's model
   // (the "forgets the LLM setting" report). gatewayState stays 'open' across a
   // swap (background sockets persist), so the open→open effect won't re-run.
-  const activeGatewayProfile = useStore($activeGatewayProfile)
   const lastGatewayProfileRef = useRef(activeGatewayProfile)
 
   useEffect(() => {
@@ -1031,12 +1035,21 @@ export function DesktopController() {
             void refreshCurrentModel()
             void queryClient.invalidateQueries({ queryKey: ['model-options'] })
           }}
+          profile={activeGatewayProfile}
           requestGateway={requestGateway}
         />
       )}
-      <ModelPickerOverlay gateway={gatewayRef.current || undefined} onSelect={selectModel} />
+      <ModelPickerOverlay
+        gateway={gatewayRef.current || undefined}
+        onSelect={selectModel}
+        profile={activeGatewayProfile}
+      />
       <SessionPickerOverlay onResume={resumeSession} />
-      <ModelVisibilityOverlay gateway={gatewayRef.current || undefined} onOpenProviders={openProviderSettings} />
+      <ModelVisibilityOverlay
+        gateway={gatewayRef.current || undefined}
+        onOpenProviders={openProviderSettings}
+        profile={activeGatewayProfile}
+      />
       <UpdatesOverlay />
       <GatewayConnectingOverlay />
       <BootFailureOverlay />
