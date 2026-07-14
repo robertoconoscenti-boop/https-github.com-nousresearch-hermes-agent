@@ -5339,6 +5339,7 @@ _AUX_TASK_SLOTS: Tuple[str, ...] = (
     "kanban_decomposer",
     "profile_describer",
     "curator",
+    "advisor",
 )
 
 
@@ -5572,6 +5573,101 @@ def set_moa_models(body: MoaConfigPayload, profile: Optional[str] = None):
     except Exception:
         _log.exception("PUT /api/model/moa failed")
         raise HTTPException(status_code=500, detail="Failed to save MoA config")
+
+
+# ── Advisor endpoints ────────────────────────────────────────────────
+
+class AdvisorPromptsPayload(BaseModel):
+    system_prompt: str = ""
+    executor_guidance: str = ""
+
+
+@app.get("/api/advisor/prompts")
+async def get_advisor_prompts(profile: Optional[str] = None):
+    """Return the current advisor prompts (system prompt + executor guidance)."""
+    try:
+        with _profile_scope(profile):
+            cfg = load_config()
+        # The prompts are stored in the tool's default constants, but can be overridden
+        # via config. We return the effective values.
+        from tools.advisor import _ADVISOR_SYSTEM_PROMPT as default_system
+        from agent.prompt_builder import ADVISOR_GUIDANCE as default_guidance
+
+        aux_cfg = cfg.get("auxiliary", {}) if isinstance(cfg, dict) else {}
+        advisor_cfg = aux_cfg.get("advisor", {}) if isinstance(aux_cfg, dict) else {}
+
+        system_prompt = advisor_cfg.get("system_prompt", "") or default_system
+        # Executor guidance is in prompt_builder.py, not configurable yet
+        executor_guidance = default_guidance
+
+        return {
+            "system_prompt": system_prompt,
+            "executor_guidance": executor_guidance,
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        _log.exception("GET /api/advisor/prompts failed")
+        raise HTTPException(status_code=500, detail="Failed to read advisor prompts")
+
+
+@app.put("/api/advisor/prompts")
+async def set_advisor_prompts(body: AdvisorPromptsPayload, profile: Optional[str] = None):
+    """Persist the advisor system prompt and executor guidance.
+    Note: executor_guidance is in prompt_builder.py source code; only system_prompt
+    is persisted to config.yaml. The UI can edit both but only system_prompt saves.
+    """
+    try:
+        with _profile_scope(profile):
+            cfg = load_config()
+
+        aux_cfg = cfg.get("auxiliary", {})
+        if not isinstance(aux_cfg, dict):
+            aux_cfg = {}
+        advisor_cfg = aux_cfg.get("advisor", {})
+        if not isinstance(advisor_cfg, dict):
+            advisor_cfg = {}
+
+        # Only system_prompt is persisted to config
+        advisor_cfg["system_prompt"] = body.system_prompt or ""
+        aux_cfg["advisor"] = advisor_cfg
+        cfg["auxiliary"] = aux_cfg
+
+        save_config(cfg)
+        return {"ok": True, "system_prompt": body.system_prompt}
+    except HTTPException:
+        raise
+    except Exception:
+        _log.exception("PUT /api/advisor/prompts failed")
+        raise HTTPException(status_code=500, detail="Failed to save advisor prompts")
+
+
+@app.post("/api/advisor/test")
+async def test_advisor(body: dict, profile: Optional[str] = None):
+    """Test the advisor by sending a consultation request."""
+    try:
+        question = body.get("question", "Say 'advisor working' if you receive this.")
+        context = body.get("context", "Test message from dashboard.")
+
+        # Use the advisor tool directly
+        from tools.advisor import consult_advisor
+        import json
+
+        result = consult_advisor(question=question, context=context)
+        parsed = json.loads(result)
+
+        return {
+            "success": parsed.get("success", False),
+            "advisor_response": parsed.get("advisor_response", ""),
+            "provider": parsed.get("provider", ""),
+            "model": parsed.get("model", ""),
+            "error": parsed.get("error"),
+        }
+    except HTTPException:
+        raise
+    except Exception:
+        _log.exception("POST /api/advisor/test failed")
+        raise HTTPException(status_code=500, detail="Failed to test advisor")
 
 
 @app.post("/api/model/set")
@@ -14218,6 +14314,805 @@ async def get_models_analytics(days: int = 30, profile: Optional[str] = None):
 
 
 # ---------------------------------------------------------------------------
+# Reflection endpoints — Retrospective index + dashboard
+# ---------------------------------------------------------------------------
+
+from dataclasses import dataclass, field
+from functools import lru_cache
+import re
+
+# Project registry cache (TTL: 5 minutes)
+_PROJECT_REGISTRY_CACHE: Optional[Tuple[float, List[Dict[str, Any]]]] = None
+_PROJECT_REGISTRY_TTL = 300  # seconds
+
+# Session-project association cache
+_SESSION_PROJECT_CACHE: Optional[Tuple[float, Dict[str, List[str]]]] = None
+_SESSION_PROJECT_TTL = 300  # seconds
+
+
+def _normalize_name(name: str) -> str:
+    """Normalize project/session names for matching: lowercase, remove punctuation, split camelCase."""
+    # Split camelCase and PascalCase
+    name = re.sub(r'([a-z])([A-Z])', r'\1 \2', name)
+    # Remove punctuation, keep alphanumeric and spaces
+    name = re.sub(r'[^a-zA-Z0-9\s]', ' ', name)
+    # Lowercase and collapse whitespace
+    return ' '.join(name.lower().split())
+
+
+def _build_project_registry() -> List[Dict[str, Any]]:
+    """Scan projects/, research/, kanban/boards/ to build a unified project registry."""
+    projects = []
+    hermes_home = Path.home() / ".hermes"
+    
+    # 1. Projects directory
+    projects_dir = hermes_home / "projects"
+    if projects_dir.exists():
+        for item in projects_dir.iterdir():
+            if item.is_dir() and not item.name.startswith('.'):
+                normalized = _normalize_name(item.name)
+                projects.append({
+                    "id": f"project:{item.name}",
+                    "name": item.name,
+                    "normalized_name": normalized,
+                    "type": "project",
+                    "path": str(item),
+                    "aliases": [normalized, item.name.lower()],
+                    "session_count": 0,
+                    "last_activity": None,
+                    "task_counts": {"total": 0, "done": 0, "in_progress": 0, "blocked": 0},
+                })
+    
+    # 2. Research directory
+    research_dir = hermes_home / "research"
+    if research_dir.exists():
+        for item in research_dir.iterdir():
+            if item.is_dir() and not item.name.startswith('.'):
+                normalized = _normalize_name(item.name)
+                projects.append({
+                    "id": f"research:{item.name}",
+                    "name": item.name,
+                    "normalized_name": normalized,
+                    "type": "research",
+                    "path": str(item),
+                    "aliases": [normalized, item.name.lower()],
+                    "session_count": 0,
+                    "last_activity": None,
+                    "task_counts": {"total": 0, "done": 0, "in_progress": 0, "blocked": 0},
+                })
+    
+    # 3. Kanban boards
+    kanban_dir = hermes_home / "kanban" / "boards"
+    if kanban_dir.exists():
+        for item in kanban_dir.iterdir():
+            if item.is_dir() and not item.name.startswith('.') and item.name != "_archived":
+                normalized = _normalize_name(item.name)
+                # Get task counts from board's kanban.db
+                task_counts = {"total": 0, "done": 0, "in_progress": 0, "blocked": 0}
+                board_db_path = item / "kanban.db"
+                if board_db_path.exists():
+                    try:
+                        import sqlite3
+                        conn = sqlite3.connect(str(board_db_path))
+                        conn.row_factory = sqlite3.Row
+                        cur = conn.execute("SELECT status FROM tasks")
+                        for row in cur.fetchall():
+                            status = (row["status"] or "").lower()
+                            task_counts["total"] += 1
+                            if status == "done":
+                                task_counts["done"] += 1
+                            elif status in ("running", "ready", "todo", "scheduled"):
+                                task_counts["in_progress"] += 1
+                            elif status == "blocked":
+                                task_counts["blocked"] += 1
+                        conn.close()
+                    except Exception:
+                        pass
+                
+                projects.append({
+                    "id": f"board:{item.name}",
+                    "name": item.name,
+                    "normalized_name": normalized,
+                    "type": "kanban",
+                    "path": str(item),
+                    "aliases": [normalized, item.name.lower()],
+                    "session_count": 0,
+                    "last_activity": None,
+                    "task_counts": task_counts,
+                })
+    
+    return projects
+
+
+def get_project_registry(force_refresh: bool = False) -> List[Dict[str, Any]]:
+    """Get the project registry with caching."""
+    global _PROJECT_REGISTRY_CACHE
+    now = time.time()
+    
+    if not force_refresh and _PROJECT_REGISTRY_CACHE:
+        cached_time, cached_data = _PROJECT_REGISTRY_CACHE
+        if now - cached_time < _PROJECT_REGISTRY_TTL:
+            return cached_data
+    
+    projects = _build_project_registry()
+    _PROJECT_REGISTRY_CACHE = (now, projects)
+    return projects
+
+
+def _classify_task_type(title: str, content: str = "") -> str:
+    """Classify a session into task type based on title/content keywords."""
+    text = (title + " " + content[:500]).lower()
+    
+    # Coding keywords
+    if any(kw in text for kw in ["code", "implement", "fix", "bug", "build", "compile", "debug", "refactor", "api", "endpoint", "function", "class", "module", "library", "package", "deploy", "docker", "gradle", "cargo", "npm", "build", "test", "pytest"]):
+        return "coding"
+    
+    # Research keywords
+    if any(kw in text for kw in ["research", "investigate", "analyze", "study", "paper", "literature", "mechanism", "pathway", "clinical", "pubmed", "arxiv", "biorxiv", "search", "find", "evidence", "citation", "doi", "pmid"]):
+        return "research"
+    
+    # Writing keywords
+    if any(kw in text for kw in ["write", "draft", "article", "blog", "post", "document", "readme", "markdown", "copy", "edit", "rewrite", "polish", "substack", "newsletter"]):
+        return "writing"
+    
+    # Planning keywords
+    if any(kw in text for kw in ["plan", "design", "architect", "spec", "requirement", "roadmap", "strategy", "decision", "choose", "compare", "evaluate", "prioritize", "schedule"]):
+        return "planning"
+    
+    # Default: conversation
+    return "conversation"
+
+
+def _match_sessions_to_projects(months: int = 3, force_refresh: bool = False) -> Dict[str, List[str]]:
+    """Match sessions to projects based on title matching against project registry."""
+    global _SESSION_PROJECT_CACHE
+    now = time.time()
+    
+    # Check cache
+    if not force_refresh and _SESSION_PROJECT_CACHE:
+        cached_time, cached_data = _SESSION_PROJECT_CACHE
+        if now - cached_time < _SESSION_PROJECT_TTL:
+            return cached_data
+    
+    # We need to pass force_refresh as a parameter, but for now we'll just compute
+    cutoff = now - (months * 86400 * 30)
+    
+    # Get project registry
+    registry = get_project_registry()
+    
+    # Build normalized name -> project_id mapping
+    name_to_project = {}
+    for proj in registry:
+        for alias in proj["aliases"]:
+            name_to_project[alias] = proj["id"]
+        # Also add normalized name tokens
+        for token in proj["normalized_name"].split():
+            if len(token) > 2:  # Skip very short tokens
+                name_to_project[token] = proj["id"]
+    
+    # Open session DB and match
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        # Query sessions in time window
+        cur = db._conn.execute("""
+            SELECT id, title, started_at
+            FROM sessions 
+            WHERE started_at > ?
+            ORDER BY started_at DESC
+        """, (cutoff,))
+        
+        session_projects = {}
+        for row in cur.fetchall():
+            session_id = row["id"]
+            title = row["title"] or ""
+            matched_projects = set()
+            
+            # Match against project registry
+            title_normalized = _normalize_name(title)
+            for token in title_normalized.split():
+                if token in name_to_project:
+                    matched_projects.add(name_to_project[token])
+            
+            # Also check for exact substring matches on original names
+            title_lower = title.lower()
+            for proj in registry:
+                for alias in proj["aliases"]:
+                    if alias and alias in title_lower:
+                        matched_projects.add(proj["id"])
+            
+            session_projects[session_id] = list(matched_projects)
+        
+        _SESSION_PROJECT_CACHE = (now, session_projects)
+        return session_projects
+    finally:
+        db.close()
+
+
+@dataclass
+class SessionWithProjects:
+    id: str
+    title: str
+    started_at: float
+    ended_at: Optional[float]
+    message_count: int
+    project_ids: List[str]
+    task_type: str
+
+
+def _get_sessions_with_projects(months: int = 3, limit: int = 50, offset: int = 0) -> Tuple[List[SessionWithProjects], int]:
+    """Get sessions with project associations and task type classification."""
+    cutoff = time.time() - (months * 86400 * 30)
+    session_projects = _match_sessions_to_projects(months, force_refresh=False)
+    
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        # Count total
+        cur = db._conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE started_at > ?", (cutoff,)
+        )
+        total = cur.fetchone()[0]
+        
+        # Get paginated sessions
+        cur = db._conn.execute("""
+            SELECT id, title, started_at, ended_at, message_count
+            FROM sessions 
+            WHERE started_at > ?
+            ORDER BY started_at DESC
+            LIMIT ? OFFSET ?
+        """, (cutoff, limit, offset))
+        
+        sessions = []
+        for row in cur.fetchall():
+            sid = row["id"]
+            project_ids = session_projects.get(sid, [])
+            title = row["title"] or ""
+            
+            # Classify task type from title (could enhance with content later)
+            task_type = _classify_task_type(title)
+            
+            sessions.append(SessionWithProjects(
+                id=sid,
+                title=title,
+                started_at=row["started_at"],
+                ended_at=row["ended_at"],
+                message_count=row["message_count"] or 0,
+                project_ids=project_ids,
+                task_type=task_type
+            ))
+        
+        return sessions, total
+    finally:
+        db.close()
+
+
+@dataclass
+class ProjectWithStats:
+    id: str
+    name: str
+    type: str
+    path: str
+    session_count: int
+    last_activity: Optional[float]
+    task_counts: Dict[str, int]
+    estimated_time_score: int  # proxy: sum of message counts
+
+
+@app.get("/api/reflection/projects")
+async def get_reflection_projects(months: int = 3, profile: Optional[str] = None):
+    """Get all projects with session counts and activity stats for the reflection dashboard."""
+    cutoff = time.time() - (months * 86400 * 30)
+    
+    # Get project registry
+    registry = get_project_registry()
+    
+    # Get session-project associations
+    session_projects = _match_sessions_to_projects(months, force_refresh=False)
+    
+    # Count sessions per project and get last activity
+    project_sessions = {}
+    for session_id, project_ids in session_projects.items():
+        for pid in project_ids:
+            if pid not in project_sessions:
+                project_sessions[pid] = {"count": 0, "last_activity": 0, "total_messages": 0}
+            project_sessions[pid]["count"] += 1
+    
+    # Get last activity timestamps from session DB
+    from hermes_state import SessionDB
+    db = _open_session_db_for_profile(profile)
+    try:
+        # Get sessions with their project associations for last_activity
+        cur = db._conn.execute("""
+            SELECT id, started_at, message_count
+            FROM sessions 
+            WHERE started_at > ?
+            ORDER BY started_at DESC
+        """, (cutoff,))
+        
+        for row in cur.fetchall():
+            sid = row["id"]
+            project_ids = session_projects.get(sid, [])
+            for pid in project_ids:
+                if pid in project_sessions:
+                    if row["started_at"] > project_sessions[pid]["last_activity"]:
+                        project_sessions[pid]["last_activity"] = row["started_at"]
+                    project_sessions[pid]["total_messages"] = project_sessions[pid].get("total_messages", 0) + (row["message_count"] or 0)
+    finally:
+        db.close()
+    
+    # Build response
+    result = []
+    for proj in registry:
+        stats = project_sessions.get(proj["id"], {"count": 0, "last_activity": None, "total_messages": 0})
+        result.append({
+            "id": proj["id"],
+            "name": proj["name"],
+            "type": proj["type"],
+            "path": proj["path"],
+            "session_count": stats["count"],
+            "last_activity": stats["last_activity"],
+            "task_counts": proj["task_counts"],
+            "estimated_time_score": stats.get("total_messages", 0),  # proxy for time
+        })
+    
+    # Sort by session count descending, then last activity
+    result.sort(key=lambda x: (x["session_count"], x["last_activity"] or 0), reverse=True)
+    
+    return {"projects": result, "period_months": months}
+
+
+@app.get("/api/reflection/timeline")
+async def get_reflection_timeline(
+    months: int = 3,
+    limit: int = 50,
+    offset: int = 0,
+    profile: Optional[str] = None,
+):
+    """Get paginated session timeline with project associations and task type classification."""
+    sessions, total = _get_sessions_with_projects(months, limit, offset)
+    
+    return {
+        "sessions": [
+            {
+                "id": s.id,
+                "title": s.title,
+                "started_at": s.started_at,
+                "ended_at": s.ended_at,
+                "message_count": s.message_count,
+                "project_ids": s.project_ids,
+                "task_type": s.task_type,
+            }
+            for s in sessions
+        ],
+        "pagination": {
+            "limit": limit,
+            "offset": offset,
+            "total": total,
+            "returned": len(sessions),
+        },
+        "period_months": months,
+    }
+
+
+@app.get("/api/reflection/heatmap")
+async def get_reflection_heatmap(months: int = 3, profile: Optional[str] = None):
+    """Get usage heatmap: hour of day × day of week grid."""
+    cutoff = time.time() - (months * 86400 * 30)
+    
+    from hermes_state import SessionDB
+    db = _open_session_db_for_profile(profile)
+    try:
+        cur = db._conn.execute("""
+            SELECT started_at
+            FROM sessions
+            WHERE started_at > ?
+        """, (cutoff,))
+        
+        # Initialize 7x24 grid (day of week × hour of day)
+        heatmap = [[0 for _ in range(24)] for _ in range(7)]
+        
+        for row in cur.fetchall():
+            ts = row["started_at"]
+            dt = datetime.fromtimestamp(ts)
+            dow = dt.weekday()  # 0=Monday
+            hour = dt.hour
+            heatmap[dow][hour] += 1
+        
+        return {
+            "heatmap": heatmap,
+            "days": ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"],
+            "hours": list(range(24)),
+            "period_months": months,
+        }
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Topic Map (Phase 2)
+# ---------------------------------------------------------------------------
+
+import math
+from collections import Counter
+
+# Stop words for topic extraction
+_STOP_WORDS = {
+    "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by", "from", "as", "is", "was", "are", "were", "be", "been", "being", "have", "has", "had", "do", "does", "did", "will", "would", "could", "should", "may", "might", "must", "can", "this", "that", "these", "those", "i", "you", "he", "she", "it", "we", "they", "me", "him", "her", "us", "them", "my", "your", "his", "its", "our", "their", "mine", "yours", "hers", "ours", "theirs", "what", "which", "who", "whom", "whose", "where", "when", "why", "how", "all", "each", "every", "both", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "just", "now", "then", "here", "there", "when", "where", "why", "how", "if", "else", "while", "after", "before", "since", "until", "because", "although", "though", "even", "whether", "unless", "until", "while", "once", "twice", "times", "about", "above", "below", "between", "into", "through", "during", "before", "after", "above", "below", "up", "down", "out", "off", "over", "under", "again", "further", "then", "once", "here", "there", "when", "where", "why", "how", "all", "any", "both", "each", "few", "more", "most", "other", "some", "such", "no", "nor", "not", "only", "own", "same", "so", "than", "too", "very", "s", "t", "can", "will", "just", "don", "should", "now", "d", "ll", "m", "o", "re", "ve", "y", "ain", "aren", "couldn", "didn", "doesn", "hadn", "hasn", "haven", "isn", "ma", "mightn", "mustn", "needn", "shan", "shouldn", "wasn", "weren", "won", "wouldn",
+}
+
+def _extract_topics_from_text(text: str, max_terms: int = 50) -> list[tuple[str, int]]:
+    """Extract significant terms from text using simple frequency analysis."""
+    import re
+    # Simple tokenization
+    words = re.findall(r'\b[a-zA-Z]{3,}\b', text.lower())
+    # Filter stop words and short words
+    filtered = [w for w in words if w not in _STOP_WORDS and len(w) >= 3]
+    # Count frequencies
+    counter = Counter(filtered)
+    return counter.most_common(max_terms)
+
+
+def _get_session_messages_for_topic(months: int = 3, limit_sessions: int = 200) -> list[dict]:
+    """Get sessions with their messages for topic analysis."""
+    cutoff = time.time() - (months * 86400 * 30)
+    
+    from hermes_state import SessionDB
+    db = SessionDB()
+    try:
+        # Get recent sessions
+        cur = db._conn.execute("""
+            SELECT id, title, started_at, message_count
+            FROM sessions
+            WHERE started_at > ? AND message_count > 0
+            ORDER BY started_at DESC
+            LIMIT ?
+        """, (cutoff, limit_sessions))
+        
+        sessions = []
+        for row in cur.fetchall():
+            # Get messages for this session
+            msg_cur = db._conn.execute("""
+                SELECT content FROM messages 
+                WHERE session_id = ? AND role = 'user' AND content IS NOT NULL AND content != ''
+                ORDER BY timestamp ASC
+            """, (row["id"],))
+            
+            user_content = " ".join([r["content"] for r in msg_cur.fetchall() if r["content"]])
+            if user_content:
+                sessions.append({
+                    "id": row["id"],
+                    "title": row["title"],
+                    "started_at": row["started_at"],
+                    "message_count": row["message_count"],
+                    "user_content": user_content[:10000],  # Limit per session
+                })
+        return sessions
+    finally:
+        db.close()
+
+
+@app.get("/api/reflection/topics")
+async def get_reflection_topics(months: int = 3, profile: Optional[str] = None):
+    """Get topic map: clustered keywords from session content over time."""
+    sessions = _get_session_messages_for_topic(months)
+    
+    if not sessions:
+        return {"clusters": [], "period_months": months, "total_sessions": 0}
+    
+    # Extract terms from each session
+    session_terms = []
+    all_terms = Counter()
+    
+    for session in sessions:
+        terms = _extract_topics_from_text(session["user_content"], max_terms=30)
+        session_terms.append({
+            "session_id": session["id"],
+            "title": session["title"],
+            "started_at": session["started_at"],
+            "terms": terms,
+        })
+        for term, count in terms:
+            all_terms[term] += count
+    
+    # Get top terms globally
+    top_terms = all_terms.most_common(50)
+    
+    # Simple clustering: group terms that co-occur in sessions
+    # Build co-occurrence matrix for top 20 terms
+    top_term_names = [t[0] for t in top_terms[:20]]
+    term_to_sessions = {term: set() for term in top_term_names}
+    
+    for st in session_terms:
+        session_id = st["session_id"]
+        session_terms_set = {t[0] for t in st["terms"]}
+        for term in top_term_names:
+            if term in session_terms_set:
+                term_to_sessions[term].add(session_id)
+    
+    # Cluster by Jaccard similarity
+    clusters = []
+    used = set()
+    
+    for term in top_term_names:
+        if term in used:
+            continue
+        sessions_with_term = term_to_sessions[term]
+        if not sessions_with_term:
+            continue
+            
+        # Find related terms
+        cluster = [term]
+        used.add(term)
+        
+        for other_term in top_term_names:
+            if other_term in used or other_term == term:
+                continue
+            other_sessions = term_to_sessions[other_term]
+            if not other_sessions:
+                continue
+            # Jaccard similarity
+            intersection = len(sessions_with_term & other_sessions)
+            union = len(sessions_with_term | other_sessions)
+            if union > 0 and intersection / union > 0.3:  # 30% overlap threshold
+                cluster.append(other_term)
+                used.add(other_term)
+        
+        if cluster:
+            # Calculate cluster weight
+            weight = sum(len(term_to_sessions[t]) for t in cluster)
+            clusters.append({
+                "label": cluster[0],
+                "terms": cluster,
+                "weight": weight,
+                "session_count": len(set().union(*[term_to_sessions[t] for t in cluster])),
+            })
+    
+    # Sort clusters by weight
+    clusters.sort(key=lambda c: c["weight"], reverse=True)
+    
+    # Also include time-series data: top terms per month
+    from collections import defaultdict
+    monthly_terms = defaultdict(Counter)
+    
+    for session in sessions:
+        month_key = datetime.fromtimestamp(session["started_at"]).strftime("%Y-%m")
+        terms = _extract_topics_from_text(session["user_content"], max_terms=20)
+        for term, count in terms:
+            monthly_terms[month_key][term] += count
+    
+    timeline = []
+    for month in sorted(monthly_terms.keys()):
+        timeline.append({
+            "month": month,
+            "top_terms": monthly_terms[month].most_common(10),
+        })
+    
+    return {
+        "clusters": clusters[:10],  # Top 10 clusters
+        "top_terms": top_terms[:30],
+        "timeline": timeline,
+        "period_months": months,
+        "total_sessions": len(sessions),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Kanban Board Index (Phase 2)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/reflection/kanban")
+async def get_reflection_kanban(profile: Optional[str] = None):
+    """Get all kanban boards with stats for the reflection dashboard."""
+    hermes_home = Path.home() / ".hermes"
+    kanban_dir = hermes_home / "kanban" / "boards"
+    
+    if not kanban_dir.exists():
+        return {"boards": [], "total": 0}
+    
+    boards = []
+    
+    for item in kanban_dir.iterdir():
+        if not item.is_dir() or item.name.startswith('.'):
+            continue
+        
+        board_db_path = item / "kanban.db"
+        if not board_db_path.exists():
+            continue
+        
+        try:
+            import sqlite3
+            conn = sqlite3.connect(str(board_db_path))
+            conn.row_factory = sqlite3.Row
+            
+            # Get board metadata
+            board_meta = {}
+            try:
+                meta_file = item / "board.json"
+                if meta_file.exists():
+                    import json
+                    board_meta = json.loads(meta_file.read_text())
+            except Exception:
+                pass
+            
+            # Get task counts by status
+            cur = conn.execute("SELECT status, COUNT(*) as count FROM tasks GROUP BY status")
+            task_counts = {"total": 0, "done": 0, "in_progress": 0, "blocked": 0, "backlog": 0}
+            for row in cur.fetchall():
+                status = (row["status"] or "").lower()
+                count = row["count"]
+                task_counts["total"] += count
+                if status == "done":
+                    task_counts["done"] = count
+                elif status in ("running", "ready", "todo", "scheduled", "in progress"):
+                    task_counts["in_progress"] += count
+                elif status == "blocked":
+                    task_counts["blocked"] = count
+                elif status == "backlog":
+                    task_counts["backlog"] = count
+            
+            # Get last activity
+            cur = conn.execute("SELECT MAX(last_heartbeat_at) as last_updated FROM tasks WHERE last_heartbeat_at IS NOT NULL")
+            row = cur.fetchone()
+            last_activity = row["last_updated"] if row and row["last_updated"] else None
+            
+            # Fallback to completed_at if no heartbeat
+            if not last_activity:
+                cur = conn.execute("SELECT MAX(completed_at) as last_updated FROM tasks WHERE completed_at IS NOT NULL")
+                row = cur.fetchone()
+                last_activity = row["last_updated"] if row and row["last_updated"] else None
+            
+            # Fallback to started_at
+            if not last_activity:
+                cur = conn.execute("SELECT MAX(started_at) as last_updated FROM tasks WHERE started_at IS NOT NULL")
+                row = cur.fetchone()
+                last_activity = row["last_updated"] if row and row["last_updated"] else None
+            
+            conn.close()
+            
+            boards.append({
+                "id": item.name,
+                "name": board_meta.get("name", item.name),
+                "description": board_meta.get("description", ""),
+                "path": str(item),
+                "task_counts": task_counts,
+                "last_activity": last_activity,
+                "archived": item.name.startswith("_archived") or "_archived" in item.name,
+            })
+        except Exception as e:
+            continue
+    
+    # Sort by last activity descending
+    boards.sort(key=lambda b: b["last_activity"] or 0, reverse=True)
+    
+    return {"boards": boards, "total": len(boards)}
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Research Index (Phase 2)
+# ---------------------------------------------------------------------------
+
+@app.get("/api/reflection/research")
+async def get_reflection_research(profile: Optional[str] = None):
+    """Get research index: scanned research directories with papers and findings."""
+    hermes_home = Path.home() / ".hermes"
+    research_dir = hermes_home / "research"
+    
+    if not research_dir.exists():
+        return {"projects": [], "total": 0}
+    
+    projects = []
+    
+    for item in research_dir.iterdir():
+        if not item.is_dir() or item.name.startswith('.'):
+            continue
+        
+        try:
+            # Scan for markdown files (research papers, findings, formulations)
+            md_files = list(item.glob("*.md")) + list(item.glob("**/*.md"))
+            pdf_files = list(item.glob("*.pdf")) + list(item.glob("**/*.pdf"))
+            json_files = list(item.glob("*.json")) + list(item.glob("**/*.json"))
+            
+            # Get total size
+            total_size = sum(f.stat().st_size for f in item.rglob("*") if f.is_file())
+            
+            # Extract key info from markdown files
+            papers = []
+            findings = []
+            formulations = []
+            
+            for md_file in md_files:
+                try:
+                    content = md_file.read_text(encoding='utf-8', errors='ignore')
+                    # Extract first heading as title
+                    title = md_file.stem
+                    for line in content.split('\n')[:10]:
+                        if line.startswith('# '):
+                            title = line[2:].strip()
+                            break
+                    
+                    # Categorize by keywords
+                    content_lower = content.lower()
+                    if any(kw in content_lower for kw in ['formulation', 'recipe', 'lotion', 'cream', 'shampoo', 'concentration', '%', 'mg/ml', 'cutsheet']):
+                        formulations.append({
+                            "file": md_file.name,
+                            "title": title,
+                            "path": str(md_file.relative_to(hermes_home)),
+                        })
+                    elif any(kw in content_lower for kw in ['research', 'study', 'paper', 'pubmed', 'pmid', 'doi', 'clinical', 'trial', 'mechanism', 'pathway']):
+                        papers.append({
+                            "file": md_file.name,
+                            "title": title,
+                            "path": str(md_file.relative_to(hermes_home)),
+                        })
+                    else:
+                        findings.append({
+                            "file": md_file.name,
+                            "title": title,
+                            "path": str(md_file.relative_to(hermes_home)),
+                        })
+                except Exception:
+                    pass
+            
+            # Get last modified
+            last_modified = max(
+                (f.stat().st_mtime for f in item.rglob("*") if f.is_file()),
+                default=None
+            )
+            
+            projects.append({
+                "id": item.name,
+                "name": item.name,
+                "path": str(item),
+                "papers": papers,
+                "findings": findings,
+                "formulations": formulations,
+                "file_counts": {
+                    "markdown": len(md_files),
+                    "pdf": len(pdf_files),
+                    "json": len(json_files),
+                },
+                "total_size_bytes": total_size,
+                "last_modified": last_modified,
+            })
+        except Exception:
+            continue
+    
+    # Sort by last modified descending
+    projects.sort(key=lambda p: p["last_modified"] or 0, reverse=True)
+    
+    return {"projects": projects, "total": len(projects)}
+
+
+# ---------------------------------------------------------------------------
+# Reflection — Task Type Classification (Phase 2d)
+# ---------------------------------------------------------------------------
+
+def _classify_task_type(title: str, content: str = "") -> str:
+    """Classify a session into task type based on title/content keywords."""
+    text = (title + " " + content[:500]).lower()
+    
+    # Coding keywords
+    if any(kw in text for kw in ["code", "implement", "fix", "bug", "build", "compile", "debug", "refactor", "api", "endpoint", "function", "class", "module", "library", "package", "deploy", "docker", "gradle", "cargo", "npm", "test", "pytest"]):
+        return "coding"
+    
+    # Research keywords
+    if any(kw in text for kw in ["research", "investigate", "analyze", "study", "paper", "literature", "mechanism", "pathway", "clinical", "pubmed", "arxiv", "biorxiv", "search", "find", "evidence", "citation", "doi", "pmid"]):
+        return "research"
+    
+    # Writing keywords
+    if any(kw in text for kw in ["write", "draft", "article", "blog", "post", "document", "readme", "markdown", "copy", "edit", "rewrite", "polish", "substack", "newsletter"]):
+        return "writing"
+    
+    # Planning keywords
+    if any(kw in text for kw in ["plan", "design", "architect", "spec", "requirement", "roadmap", "strategy", "decision", "choose", "compare", "evaluate", "prioritize", "schedule"]):
+        return "planning"
+    
+    # Default: conversation
+    return "conversation"
+
+
+# ---------------------------------------------------------------------------
 # /api/pty — PTY-over-WebSocket bridge for the dashboard "Chat" tab.
 #
 # The endpoint spawns the same ``hermes --tui`` binary the CLI uses, behind
@@ -16941,6 +17836,585 @@ _mount_plugin_api_routes()
 from hermes_cli.dashboard_auth.routes import router as _dashboard_auth_router  # noqa: E402
 app.include_router(_dashboard_auth_router)
 
+
+# ===========================================================================
+# Rule-Injector API Routes
+# ===========================================================================
+# These routes were originally in a separate fragment. They provide CRUD
+# operations for the rule-injector plugin's rules.json via the dashboard API.
+
+import uuid as _ri_uuid
+
+class _RuleInjectorTriggerBase(BaseModel):
+    """Base model for trigger configuration."""
+    type: str  # keyword | regex | tool_name | tool_result_contains | result_truncated | empty_result | attempt_count | post_compaction | compound | result_contains_keywords | semantic | keyword_flexible
+    scope: Optional[str] = "latest_user_message"
+    keywords: Optional[List[str]] = None
+    patterns: Optional[List[str]] = None
+    tool_names: Optional[List[str]] = None
+    match_all: Optional[bool] = False
+    case_insensitive: Optional[bool] = True
+    min_attempts: Optional[int] = 0
+    exclude_if_skill_loaded: Optional[List[str]] = None
+    result_truncated: Optional[bool] = False
+    empty_result: Optional[bool] = False
+    result_contains_keywords: Optional[List[str]] = None
+    conditions: Optional[List[Dict[str, Any]]] = None
+    # Semantic matching fields
+    references: Optional[List[str]] = None  # reference phrases for semantic similarity
+    threshold: Optional[float] = 0.75  # cosine similarity threshold (0-1)
+    operator: Optional[str] = "and"  # compound operator: "and" | "or"
+
+
+class _RuleInjectorInjectBase(BaseModel):
+    """Base model for injection content."""
+    context: Optional[str] = None
+    result_suffix: Optional[str] = None
+    message: Optional[str] = None
+
+
+class _RuleInjectorRuleBase(BaseModel):
+    """Base model for rule-injector rules."""
+    id: Optional[str] = None
+    name: str
+    description: str = ""
+    enabled: bool = True
+    hook: str = "pre_llm_call"  # pre_llm_call | transform_tool_result | pre_verify
+    priority: int = 10
+    trigger: Dict[str, Any] = {}
+    inject: Dict[str, Any] = {}
+
+
+class _RuleInjectorRuleCreate(_RuleInjectorRuleBase):
+    pass
+
+
+class _RuleInjectorRuleUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    enabled: Optional[bool] = None
+    hook: Optional[str] = None
+    priority: Optional[int] = None
+    trigger: Optional[Dict[str, Any]] = None
+    inject: Optional[Dict[str, Any]] = None
+
+
+def _get_rules_path() -> Path:
+    """Get the path to the rule-injector rules.json file."""
+    return Path(get_hermes_home()) / "plugins" / "rule-injector" / "rules.json"
+
+
+def _load_rules_file() -> dict:
+    """Load rules from the JSON file."""
+    path = _get_rules_path()
+    if not path.exists():
+        return {"version": 1, "rules": []}
+    try:
+        with open(path, "r") as f:
+            return json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {"version": 1, "rules": []}
+
+
+def _save_rules_file(data: dict):
+    """Atomic save to rules.json."""
+    path = _get_rules_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def _validate_trigger_for_hook(hook: str, trigger: dict) -> None:
+    """Validate that trigger type is compatible with the hook."""
+    trigger_type = trigger.get("type", "keyword")
+    valid_for_hook = {
+        "pre_llm_call": {"keyword", "regex", "attempt_count", "post_compaction", "compound", "semantic", "keyword_flexible"},
+        "transform_tool_result": {"tool_name", "tool_result_contains", "result_truncated", "empty_result", "result_contains_keywords", "compound", "semantic", "keyword_flexible"},
+        "pre_verify": {"keyword", "attempt_count", "compound", "semantic", "keyword_flexible"},
+    }
+    if hook not in valid_for_hook:
+        raise HTTPException(status_code=400, detail=f"Unknown hook: {hook}")
+    if trigger_type not in valid_for_hook[hook]:
+        raise HTTPException(
+            status_code=400, 
+            detail=f"Trigger type '{trigger_type}' not valid for hook '{hook}'. Valid: {valid_for_hook[hook]}"
+        )
+
+
+@app.get("/api/rule-injector/rules")
+async def get_rule_injector_rules(request: Request):
+    """List all rule-injector rules."""
+    _require_token(request)
+    data = _load_rules_file()
+    return {"ok": True, "rules": data.get("rules", [])}
+
+
+@app.post("/api/rule-injector/rules")
+async def create_rule_injector_rule(request: Request, body: _RuleInjectorRuleCreate):
+    """Create a new rule."""
+    _require_token(request)
+    
+    # Validate trigger compatibility with hook
+    if body.trigger:
+        _validate_trigger_for_hook(body.hook, body.trigger)
+    
+    data = _load_rules_file()
+    rules = data.get("rules", [])
+
+    # Generate ID if not provided
+    rule_id = body.id or str(_ri_uuid.uuid4())[:8]
+    # Ensure unique
+    if any(r.get("id") == rule_id for r in rules):
+        raise HTTPException(status_code=400, detail="Rule ID already exists")
+
+    now = datetime.utcnow().isoformat() + "Z"
+    rule = {
+        "id": rule_id,
+        "name": body.name,
+        "description": body.description,
+        "enabled": body.enabled,
+        "hook": body.hook,
+        "priority": body.priority,
+        "trigger": body.trigger,
+        "inject": body.inject,
+        "created_at": now,
+        "updated_at": now,
+    }
+    rules.append(rule)
+    data["rules"] = rules
+    _save_rules_file(data)
+    return {"ok": True, "rule": rule}
+
+
+@app.put("/api/rule-injector/rules/{rule_id}")
+async def update_rule_injector_rule(request: Request, rule_id: str, body: _RuleInjectorRuleUpdate):
+    """Update an existing rule."""
+    _require_token(request)
+    data = _load_rules_file()
+    rules = data.get("rules", [])
+
+    for i, rule in enumerate(rules):
+        if rule.get("id") == rule_id:
+            update_data = body.dict(exclude_unset=True)
+            
+            # Validate trigger if being updated
+            if "trigger" in update_data and "hook" in update_data:
+                _validate_trigger_for_hook(update_data["hook"], update_data["trigger"])
+            elif "trigger" in update_data:
+                _validate_trigger_for_hook(rule["hook"], update_data["trigger"])
+            
+            for key, value in update_data.items():
+                rule[key] = value
+            rule["updated_at"] = datetime.utcnow().isoformat() + "Z"
+            rules[i] = rule
+            data["rules"] = rules
+            _save_rules_file(data)
+            return {"ok": True, "rule": rule}
+
+    raise HTTPException(status_code=404, detail="Rule not found")
+
+
+@app.delete("/api/rule-injector/rules/{rule_id}")
+async def delete_rule_injector_rule(request: Request, rule_id: str):
+    """Delete a rule."""
+    _require_token(request)
+    data = _load_rules_file()
+    rules = data.get("rules", [])
+
+    original_len = len(rules)
+    rules = [r for r in rules if r.get("id") != rule_id]
+    if len(rules) == original_len:
+        raise HTTPException(status_code=404, detail="Rule not found")
+
+    data["rules"] = rules
+    _save_rules_file(data)
+    return {"ok": True, "deleted_id": rule_id}
+
+
+@app.patch("/api/rule-injector/rules/{rule_id}/toggle")
+async def toggle_rule_injector_rule(request: Request, rule_id: str):
+    """Toggle a rule's enabled state without deleting it."""
+    _require_token(request)
+    data = _load_rules_file()
+    rules = data.get("rules", [])
+
+    for i, rule in enumerate(rules):
+        if rule.get("id") == rule_id:
+            rule["enabled"] = not rule.get("enabled", True)
+            rule["updated_at"] = datetime.utcnow().isoformat() + "Z"
+            rules[i] = rule
+            data["rules"] = rules
+            _save_rules_file(data)
+            return {"ok": True, "rule": rule}
+
+    raise HTTPException(status_code=404, detail="Rule not found")
+
+
+@app.get("/api/rule-injector/export")
+async def export_rule_injector_rules(request: Request):
+    """Export all rules as JSON for backup/import."""
+    _require_token(request)
+    data = _load_rules_file()
+    return {"ok": True, "export": data, "count": len(data.get("rules", []))}
+
+
+@app.post("/api/rule-injector/import")
+async def import_rule_injector_rules(request: Request):
+    """Import rules from exported JSON. Supports merge or replace mode."""
+    _require_token(request)
+    body = await request.json()
+    
+    import_data = body.get("export")
+    if not import_data:
+        raise HTTPException(status_code=400, detail="Missing 'export' field")
+    
+    mode = body.get("mode", "merge")  # merge or replace
+    
+    if not isinstance(import_data, dict) or "rules" not in import_data:
+        raise HTTPException(status_code=400, detail="Invalid export format")
+    
+    current_data = _load_rules_file()
+    current_rules = current_data.get("rules", [])
+    import_rules = import_data.get("rules", [])
+    
+    if mode == "replace":
+        new_rules = import_rules
+    else:
+        # Merge: update existing by ID, add new
+        current_by_id = {r["id"]: r for r in current_rules}
+        for r in import_rules:
+            current_by_id[r["id"]] = r
+        new_rules = list(current_by_id.values())
+    
+    # Validate all rules
+    for r in new_rules:
+        if r.get("trigger"):
+            _validate_trigger_for_hook(r["hook"], r["trigger"])
+    
+    current_data["rules"] = new_rules
+    current_data["version"] = import_data.get("version", 1)
+    _save_rules_file(current_data)
+    
+    return {"ok": True, "count": len(new_rules), "mode": mode}
+
+
+@app.get("/api/rule-injector/trigger-types")
+async def get_trigger_types(request: Request):
+    """Get available trigger types per hook for dashboard form generation."""
+    _require_token(request)
+    
+    trigger_types = {
+        "pre_llm_call": [
+            {"value": "keyword", "label": "Keyword Match", "description": "Match keywords in user message or context"},
+            {"value": "regex", "label": "Regex Match", "description": "Match regex patterns"},
+            {"value": "attempt_count", "label": "Attempt Count", "description": "Fire after N fix attempts on same problem"},
+            {"value": "post_compaction", "label": "Post Compaction", "description": "Fire after conversation compaction"},
+            {"value": "compound", "label": "Compound (AND/OR)", "description": "Combine multiple sub-conditions with AND or OR logic"},
+            {"value": "semantic", "label": "Semantic Match", "description": "Match using sentence-transformer embeddings (cosine similarity ≥ threshold)"},
+            {"value": "keyword_flexible", "label": "Keyword (Flexible)", "description": "Substring match without word boundaries — works in JSON/tool results"},
+        ],
+        "transform_tool_result": [
+            {"value": "tool_name", "label": "Tool Name", "description": "Fire when specific tool is called"},
+            {"value": "tool_result_contains", "label": "Tool Result Contains", "description": "Match keywords in tool output"},
+            {"value": "result_truncated", "label": "File Truncated", "description": "Fire when read_file returns truncated result"},
+            {"value": "empty_result", "label": "Empty Result", "description": "Fire when tool returns empty/zero results"},
+            {"value": "result_contains_keywords", "label": "Result Has Keywords", "description": "Match source code keywords in result"},
+            {"value": "compound", "label": "Compound (AND/OR)", "description": "Combine multiple sub-conditions with AND or OR logic"},
+            {"value": "semantic", "label": "Semantic Match", "description": "Match using sentence-transformer embeddings (cosine similarity ≥ threshold)"},
+            {"value": "keyword_flexible", "label": "Keyword (Flexible)", "description": "Substring match without word boundaries — works in JSON/tool results"},
+        ],
+        "pre_verify": [
+            {"value": "keyword", "label": "Keyword Match", "description": "Match keywords in recent context"},
+            {"value": "attempt_count", "label": "Attempt Count", "description": "Fire after N fix attempts"},
+            {"value": "compound", "label": "Compound (AND/OR)", "description": "Combine multiple sub-conditions with AND or OR logic"},
+            {"value": "semantic", "label": "Semantic Match", "description": "Match using sentence-transformer embeddings (cosine similarity ≥ threshold)"},
+            {"value": "keyword_flexible", "label": "Keyword (Flexible)", "description": "Substring match without word boundaries — works in JSON/tool results"},
+        ],
+    }
+    
+    return {"ok": True, "trigger_types": trigger_types}
+
+
+@app.post("/api/rule-injector/reorder")
+async def reorder_rule_injector_rules(request: Request):
+    """Reorder rules by priority (batch update)."""
+    _require_token(request)
+    body = await request.json()
+    
+    updates = body.get("rules", [])
+    if not isinstance(updates, list):
+        raise HTTPException(status_code=400, detail="Expected 'rules' array")
+    
+    data = _load_rules_file()
+    rules = data.get("rules", [])
+    rules_by_id = {r["id"]: r for r in rules}
+    
+    for update in updates:
+        rule_id = update.get("id")
+        priority = update.get("priority")
+        if rule_id in rules_by_id and priority is not None:
+            rules_by_id[rule_id]["priority"] = priority
+            rules_by_id[rule_id]["updated_at"] = datetime.utcnow().isoformat() + "Z"
+    
+    data["rules"] = list(rules_by_id.values())
+    _save_rules_file(data)
+    return {"ok": True, "count": len(rules_by_id)}
+
+# Serve the standalone rule-injector dashboard HTML with token injection
+@app.get("/rule-injector")
+async def serve_rule_injector_dashboard(request: Request):
+    """Serve the standalone rule-injector.html with session token injected."""
+    ri_path = WEB_DIST / "rule-injector.html"
+    if not ri_path.exists():
+        raise HTTPException(status_code=404, detail="rule-injector.html not found")
+    html = ri_path.read_text(encoding="utf-8")
+    # Inject the session token so the standalone page can authenticate API calls
+    token = _SESSION_TOKEN
+    bootstrap = f'<script>window.__HERMES_SESSION_TOKEN__="{token}";</script>'
+    html = html.replace("</head>", f"{bootstrap}</head>", 1)
+    return HTMLResponse(
+        html,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+# ═══════════════════════════════════════════════════════════════
+# BENCHMARK ROUTES — Hermes Harness Proficiency Benchmark
+# All routes registered BEFORE mount_spa(app) to avoid catch-all shadowing.
+# ═══════════════════════════════════════════════════════════════
+
+import threading as _threading
+
+# Import benchmark engine (lazy — degrades gracefully if benchmark plugin missing)
+_benchmark_engine = None
+
+def _get_benchmark_engine():
+    global _benchmark_engine
+    if _benchmark_engine is not None:
+        return _benchmark_engine
+    try:
+        import importlib.util as _ilu
+        _bench_path = Path.home() / ".hermes" / "plugins" / "benchmark" / "benchmark.py"
+        if not _bench_path.exists():
+            return None
+        _spec = _ilu.spec_from_file_location("benchmark_engine", _bench_path)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _benchmark_engine = _mod
+        return _benchmark_engine
+    except Exception as exc:
+        _log.warning("Failed to load benchmark engine: %s", exc)
+        return None
+
+
+# Track running benchmark in background
+_benchmark_thread = None
+_benchmark_current_run = None
+
+
+@app.get("/benchmark")
+async def serve_benchmark_dashboard(request: Request):
+    """Serve the standalone benchmark.html with session token injected."""
+    b_path = WEB_DIST / "benchmark.html"
+    if not b_path.exists():
+        raise HTTPException(status_code=404, detail="benchmark.html not found")
+    html = b_path.read_text(encoding="utf-8")
+    token = _SESSION_TOKEN
+    bootstrap = f'<script>window.__HERMES_SESSION_TOKEN__="{token}";</script>'
+    html = html.replace("</head>", f"{bootstrap}</head>", 1)
+    return HTMLResponse(
+        html,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/api/benchmark/task-sets")
+async def benchmark_get_task_sets():
+    """List available benchmark task sets."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.load_task_sets()
+
+
+@app.get("/api/benchmark/config-profiles")
+async def benchmark_get_profiles():
+    """List available config profiles."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.load_config_profiles()
+
+
+@app.post("/api/benchmark/runs")
+async def benchmark_start_run(body: dict):
+    """Start a new benchmark run in a background thread."""
+    global _benchmark_thread, _benchmark_current_run
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+
+    if engine.is_run_in_progress() or (_benchmark_thread and _benchmark_thread.is_alive()):
+        raise HTTPException(status_code=409, detail="A benchmark run is already in progress")
+
+    task_set = body.get("task_set")
+    config_profile = body.get("config_profile")
+    model = body.get("model")
+    provider = body.get("provider")
+
+    if not task_set or not config_profile:
+        raise HTTPException(status_code=400, detail="task_set and config_profile are required")
+
+    # Start run in background thread (blocking call)
+    def _run():
+        global _benchmark_current_run
+        try:
+            _benchmark_current_run = engine.run_benchmark(task_set, config_profile, model, provider)
+        except Exception as exc:
+            _log.error("Benchmark run failed: %s", exc)
+            _benchmark_current_run = {"error": str(exc)}
+
+    _benchmark_thread = _threading.Thread(target=_run, daemon=True)
+    _benchmark_thread.start()
+
+    # Generate a run ID immediately by checking DB
+    import time as _time
+    _time.sleep(0.5)  # Give thread time to create the DB row
+    db = engine.get_db()
+    try:
+        row = db.execute(
+            "SELECT id FROM runs WHERE status='running' ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        run_id = row["id"] if row else "pending"
+    finally:
+        db.close()
+
+    return {"run_id": run_id, "status": "started", "task_set": task_set, "config_profile": config_profile}
+
+
+@app.get("/api/benchmark/runs")
+async def benchmark_list_runs():
+    """List all benchmark runs."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.list_runs()
+
+
+@app.get("/api/benchmark/runs/{run_id}")
+async def benchmark_get_run(run_id: str):
+    """Get details of a specific run."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    run = engine.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@app.get("/api/benchmark/runs/{run_id}/results")
+async def benchmark_get_run_results(run_id: str):
+    """Get task results for a specific run."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.get_run_results(run_id)
+
+
+@app.delete("/api/benchmark/runs/{run_id}")
+async def benchmark_delete_run(run_id: str):
+    """Delete a benchmark run."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    deleted = engine.delete_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"ok": True, "deleted": run_id}
+
+
+@app.get("/api/benchmark/compare")
+async def benchmark_compare_runs(runs: str):
+    """Compare multiple runs. Pass run IDs as comma-separated query param."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    run_ids = [r.strip() for r in runs.split(",") if r.strip()]
+    if len(run_ids) < 2:
+        raise HTTPException(status_code=400, detail="Provide at least 2 run IDs")
+    comparison = engine.compare_runs(run_ids)
+    # Enrich with task results
+    for rid, run in comparison.items():
+        run["task_results"] = engine.get_run_results(rid)
+    return comparison
+
+
+@app.get("/api/benchmark/models")
+async def benchmark_get_models():
+    """Return all configured models and providers for the dropdown selectors."""
+    result: dict[str, list[str]] = {}
+
+    # 1. Read providers from config.yaml
+    try:
+        config = load_config()
+        providers_cfg = config.get("providers", {})
+        for prov_name, prov_cfg in providers_cfg.items():
+            models_list = list(prov_cfg.get("models", []) or [])
+            if models_list:
+                result[prov_name] = sorted(models_list)
+        # Also include the default model/provider
+        default_model = config.get("model", {}).get("default", "")
+        default_provider = config.get("model", {}).get("provider", "")
+        if default_model and default_provider:
+            result.setdefault(default_provider, [])
+            if default_model not in result[default_provider]:
+                result[default_provider].insert(0, default_model)
+            result[default_provider] = sorted(set(result[default_provider]))
+    except Exception as exc:
+        _log.warning("benchmark: failed to read config providers: %s", exc)
+
+    # 2. Read from models_dev_cache.json (rich model catalog)
+    cache_path = get_hermes_home() / "models_dev_cache.json"
+    if cache_path.exists():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            for prov_id, prov_data in cache.items():
+                if not isinstance(prov_data, dict):
+                    continue
+                models = prov_data.get("models", {})
+                if isinstance(models, dict) and models:
+                    # Filter to chat/text models (skip embedding, image, etc.)
+                    chat_models = sorted(
+                        m_id for m_id, m_info in models.items()
+                        if isinstance(m_info, dict) and
+                        m_info.get("modality", "text") in ("text", "chat", None) and
+                        "embed" not in m_id.lower() and
+                        "bge-" not in m_id.lower() and
+                        "paligemma" not in m_id.lower()
+                    )
+                    if chat_models:
+                        display_name = prov_data.get("name", prov_id)
+                        # Use the provider id as key for consistency
+                        result.setdefault(prov_id, [])
+                        existing = set(result[prov_id])
+                        for m in chat_models:
+                            if m not in existing:
+                                result[prov_id].append(m)
+                        result[prov_id] = sorted(set(result[prov_id]))
+        except Exception as exc:
+            _log.warning("benchmark: failed to read models cache: %s", exc)
+
+    return {"providers": result}
+
+
+# ═══════════════════════════════════════════════════════════════
+# END BENCHMARK ROUTES
+# ═══════════════════════════════════════════════════════════════
+
+
 mount_spa(app)
 
 
@@ -17037,6 +18511,8 @@ def _maybe_open_browser(
             pass
 
     threading.Thread(target=_open, daemon=True).start()
+
+
 
 
 def start_server(

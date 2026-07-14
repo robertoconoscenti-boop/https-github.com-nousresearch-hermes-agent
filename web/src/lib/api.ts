@@ -473,6 +473,47 @@ export const api = {
     fetchJSON<ModelsAnalyticsResponse>(
       appendProfileParam(`/api/analytics/models?days=${days}`, profile),
     ),
+
+  // Reflection dashboard endpoints
+  getReflectionProjects: (months: number, profile = getManagementProfile()) =>
+    fetchJSON<ReflectionProjectsResponse>(
+      appendProfileParam(`/api/reflection/projects?months=${months}`, profile),
+    ),
+  getReflectionTimeline: (
+    months: number,
+    limit: number = 50,
+    offset: number = 0,
+    profile = getManagementProfile(),
+  ) =>
+    fetchJSON<ReflectionTimelineResponse>(
+      appendProfileParam(
+        `/api/reflection/timeline?months=${months}&limit=${limit}&offset=${offset}`,
+        profile,
+      ),
+    ),
+  getReflectionHeatmap: (months: number, profile = getManagementProfile()) =>
+    fetchJSON<ReflectionHeatmapResponse>(
+      appendProfileParam(`/api/reflection/heatmap?months=${months}`, profile),
+    ),
+
+  // Reflection Topic Map
+  getReflectionTopics: (months: number, profile = getManagementProfile()) =>
+    fetchJSON<ReflectionTopicsResponse>(
+      appendProfileParam(`/api/reflection/topics?months=${months}`, profile),
+    ),
+
+  // Reflection Kanban
+  getReflectionKanban: (profile = getManagementProfile()) =>
+    fetchJSON<ReflectionKanbanResponse>(
+      appendProfileParam(`/api/reflection/kanban`, profile),
+    ),
+
+  // Reflection Research
+  getReflectionResearch: (profile = getManagementProfile()) =>
+    fetchJSON<ReflectionResearchResponse>(
+      appendProfileParam(`/api/reflection/research`, profile),
+    ),
+
   getConfig: (profile = getManagementProfile()) =>
     fetchJSON<Record<string, unknown>>(appendProfileParam("/api/config", profile)),
   getDefaults: () => fetchJSON<Record<string, unknown>>("/api/config/defaults"),
@@ -522,6 +563,36 @@ export const api = {
         body: JSON.stringify(body),
       },
     ),
+  // Advisor endpoints
+  getAdvisorConfig: (profile = getManagementProfile()) =>
+    fetchJSON<AdvisorConfigResponse>(
+      appendProfileParam("/api/advisor/config", profile),
+    ),
+  setAdvisorConfig: (
+    body: Partial<AdvisorConfigResponse>,
+    profile = getManagementProfile(),
+  ) =>
+    fetchJSON<{ ok: boolean }>(
+      appendProfileParam("/api/advisor/config", profile),
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    ),
+  getAdvisorPrompts: () => fetchJSON<AdvisorPromptsResponse>("/api/advisor/prompts"),
+  saveAdvisorPrompts: (body: AdvisorPromptsResponse) =>
+    fetchJSON<{ ok: boolean }>("/api/advisor/prompts", {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+  testAdvisor: (body: AdvisorTestRequest) =>
+    fetchJSON<AdvisorTestResponse>("/api/advisor/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
   saveConfig: (config: Record<string, unknown>, profile = getManagementProfile()) =>
     fetchJSON<{ ok: boolean }>(appendProfileParam("/api/config", profile), {
       method: "PUT",
@@ -2092,6 +2163,127 @@ export interface ModelsAnalyticsResponse {
   period_days: number;
 }
 
+// Reflection dashboard interfaces
+export interface ReflectionProject {
+  id: string;
+  name: string;
+  type: string;
+  path: string;
+  session_count: number;
+  last_activity: number | null;
+  task_counts: {
+    total: number;
+    done: number;
+    in_progress: number;
+    blocked: number;
+  };
+  estimated_time_score: number;
+}
+
+export interface ReflectionProjectsResponse {
+  projects: ReflectionProject[];
+  period_months: number;
+}
+
+export interface ReflectionSession {
+  id: string;
+  title: string;
+  started_at: number;
+  ended_at: number | null;
+  message_count: number;
+  project_ids: string[];
+  task_type: string;
+}
+
+export interface ReflectionTimelineResponse {
+  sessions: ReflectionSession[];
+  pagination: {
+    limit: number;
+    offset: number;
+    total: number;
+    returned: number;
+  };
+  period_months: number;
+}
+
+export interface ReflectionHeatmapResponse {
+  heatmap: number[][];
+  days: string[];
+  hours: number[];
+  period_months: number;
+}
+
+// Reflection Topic Map interfaces
+export interface ReflectionTopicCluster {
+  label: string;
+  terms: string[];
+  weight: number;
+  session_count: number;
+}
+
+export interface ReflectionTopicsResponse {
+  clusters: ReflectionTopicCluster[];
+  top_terms: [string, number][];
+  timeline: { month: string; top_terms: [string, number][] }[];
+  period_months: number;
+  total_sessions: number;
+}
+
+// Reflection Kanban interfaces
+export interface ReflectionKanbanBoard {
+  id: string;
+  name: string;
+  description: string;
+  task_counts: {
+    total: number;
+    done: number;
+    in_progress: number;
+    blocked: number;
+    backlog: number;
+  };
+  last_activity: number | null;
+  archived: boolean;
+}
+
+export interface ReflectionKanbanResponse {
+  boards: ReflectionKanbanBoard[];
+  total: number;
+}
+
+// Reflection Research interfaces
+export interface ReflectionResearchPaper {
+  file: string;
+  title: string;
+  path: string;
+}
+
+export interface ReflectionResearchFormulation {
+  file: string;
+  title: string;
+  path: string;
+}
+
+export interface ReflectionResearchProject {
+  id: string;
+  name: string;
+  path: string;
+  papers: ReflectionResearchPaper[];
+  findings: { file: string; title: string; path: string }[];
+  formulations: ReflectionResearchFormulation[];
+  file_counts: {
+    markdown: number;
+    pdf: number;
+    json: number;
+  };
+  total_size_bytes: number;
+  last_modified: number | null;
+}
+
+export interface ReflectionResearchResponse {
+  projects: ReflectionResearchProject[];
+  total: number;
+}
+
 export interface CronJobRepeat {
   times: number | null;
   completed?: number;
@@ -2354,6 +2546,42 @@ export interface ModelAssignmentResponse {
    *  Switching main never clears aux pins; this lets the UI warn the user
    *  their helper tasks aren't following the switch. Only set on scope:'main'. */
   stale_aux?: StaleAuxAssignment[];
+}
+
+// ── Advisor types ────────────────────────────────────────────────────
+
+export interface AdvisorConfigResponse {
+  provider: string;
+  model: string;
+  base_url: string;
+  api_key: string;
+  timeout: number;
+  extra_body: Record<string, unknown>;
+  system_prompt: string;
+  temperature: number;
+  max_tokens: number;
+  visible_advice: boolean;
+  max_retries: number;
+  retry_base_delay: number;
+}
+
+export interface AdvisorPromptsResponse {
+  system_prompt: string;
+  executor_guidance: string;
+}
+
+export interface AdvisorTestRequest {
+  question: string;
+  context: string;
+}
+
+export interface AdvisorTestResponse {
+  success: boolean;
+  advisor_response?: string;
+  provider?: string;
+  model?: string;
+  visible?: boolean;
+  error?: string;
 }
 
 // ── OAuth provider types ────────────────────────────────────────────────

@@ -17349,7 +17349,18 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
             require_platform_override_for={Platform.MATTERMOST},
         )
         _thinking_enabled = _thinking_mode != "off"
-        needs_progress_queue = tool_progress_enabled or _thinking_enabled
+
+
+        # moa.show_references: when true, emit each reference model's output
+        # as a visible message in the gateway. Independent of tool_progress.
+        _moa_show_references = _display_surface_mode(
+            "moa.show_references",
+            default=False,
+            require_platform_override_for={Platform.MATTERMOST},
+        )
+        _moa_show_references_enabled = _moa_show_references != "off"
+
+        needs_progress_queue = tool_progress_enabled or _thinking_enabled or _moa_show_references_enabled
 
 
         # Queue for progress messages (thread-safe)
@@ -17471,7 +17482,8 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
 
             # "_thinking" is assistant scratch text between tool calls.  It
             # is never ordinary tool progress: only relay it when the platform
-            # explicitly opted into thinking_progress.  Handle both legacy
+            # "thinking_progress" is independent — only relay it when the platform
+            # explicitly opted into thinking_progress. Handle both legacy
             # callback shapes: ("_thinking", text) and
             # ("reasoning.available", "_thinking", text, ...).
             if event_type == "_thinking" or tool_name == "_thinking":
@@ -17483,7 +17495,26 @@ class GatewayRunner(GatewayAuthorizationMixin, GatewayKanbanWatchersMixin, Gatew
                     progress_queue.put(msg)
                 return
 
-            # If tool_progress is off, only _thinking passes through (above).
+            # Handle MoA reference model outputs — show each reference model's
+            # response before the aggregator synthesizes the final answer.
+            # This is independent of tool_progress_enabled.
+            if event_type == "moa.reference":
+                moa_show_refs = cfg_get(config, "moa", "show_references", default=False)
+                if not moa_show_refs:
+                    return
+                label = str(kwargs.get("label") or "")
+                text = str(kwargs.get("text") or "")
+                idx = kwargs.get("index")
+                count = kwargs.get("count")
+                if text:
+                    prefix = f"🤖 **{label}**"
+                    if idx is not None and count is not None:
+                        prefix += f" ({idx}/{count})"
+                    msg = f"{prefix}\n{text}"
+                    progress_queue.put(msg)
+                return
+
+            # If tool_progress is off, only _thinking and moa.reference pass through.
             # Regular tool calls are suppressed.
             if not tool_progress_enabled:
                 return

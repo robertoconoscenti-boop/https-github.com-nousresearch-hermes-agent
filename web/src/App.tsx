@@ -22,6 +22,7 @@ import {
   Activity,
   BarChart3,
   BookOpen,
+  Brain,
   Clock,
   Code,
   Cpu,
@@ -53,6 +54,7 @@ import {
   Wrench,
   X,
   Zap,
+  LayoutDashboard,
 } from "lucide-react";
 import { Button } from "@nous-research/ui/ui/components/button";
 import { SelectionSwitcher } from "@nous-research/ui/ui/components/selection-switcher";
@@ -91,6 +93,8 @@ import ChannelsPage from "@/pages/ChannelsPage";
 import WebhooksPage from "@/pages/WebhooksPage";
 import SystemPage from "@/pages/SystemPage";
 import ChatPage from "@/pages/ChatPage";
+import AdvisorPage from "@/pages/AdvisorPage";
+import { ReflectionPage } from "@/pages/ReflectionPage";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { useI18n } from "@/i18n";
@@ -150,6 +154,8 @@ const BUILTIN_ROUTES_CORE: Record<string, ComponentType> = {
   "/config": ConfigPage,
   "/env": EnvPage,
   "/docs": DocsPage,
+  "/advisor": AdvisorPage,
+  "/reflection": ReflectionPage,
 };
 
 // Route placeholder for /chat.  The persistent ChatPage host (rendered
@@ -179,6 +185,16 @@ const BUILTIN_NAV_REST: NavItem[] = [
     labelKey: "models",
     label: "Models",
     icon: Cpu,
+  },
+  {
+    path: "/reflection",
+    label: "Reflection",
+    icon: LayoutDashboard,
+  },
+  {
+    path: "/advisor",
+    label: "Advisor",
+    icon: Brain,
   },
   { path: "/logs", labelKey: "logs", label: "Logs", icon: FileText },
   { path: "/cron", labelKey: "cron", label: "Cron", icon: Clock },

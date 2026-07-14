@@ -1,0 +1,50 @@
+name: "prompt_pruner"
+description: "Deterministic prompt pruning layer with LLM summarization fallback. Based on the prompt-pruning-layer library (Emmimal, MIT). Runs three deterministic passes (expired context elimination, duplicate elimination, dependency restoration) before optionally falling back to structured LLM summarization."
+version: "1.0.0"
+author: "Hermes Agent (adapted from Emmimal/prompt-pruning-layer)"
+license: "MIT"
+category: "context_engine"
+entry_point: "plugins.context_engine.prompt_pruner"
+engine_class: "PromptPrunerEngine"
+min_hermes_version: "0.16.0"
+config_schema:
+  threshold_percent:
+    type: "float"
+    default: 0.90
+    description: "Fraction of context window to trigger LLM fallback (default: 0.90 = 90%)"
+  protect_first_n:
+    type: "integer"
+    default: 3
+    description: "Minimum messages to keep at head (system + first exchange)"
+  protect_last_n:
+    type: "integer"
+    default: 20
+    description: "Minimum messages to keep at tail"
+  prune_success_threshold:
+    type: "float"
+    default: 0.15
+    description: "Token reduction fraction needed to consider pruning sufficient"
+  fallback_to_llm:
+    type: "boolean"
+    default: true
+    description: "Enable LLM summarization fallback when pruning isn't enough"
+  llm_threshold:
+    type: "float"
+    default: 0.90
+    description: "Threshold for LLM fallback stage (default: same as threshold_percent = 90%)"
+  max_turns_before_expire:
+    type: "integer"
+    default: 100
+    description: "Maximum turns before tool outputs expire"
+  summary_target_ratio:
+    type: "float"
+    default: 0.20
+    description: "Summary token budget as fraction of threshold"
+  periodic_prune_enabled:
+    type: "boolean"
+    default: true
+    description: "Run deterministic pruning periodically throughout sessions"
+  periodic_prune_interval:
+    type: "integer"
+    default: 10
+    description: "Run periodic pruning every N turns (default: 10)"
