@@ -60,7 +60,12 @@ describe('approvalAction — pure key dispatch for ApprovalPrompt', () => {
   })
 
   it('offers only once and deny for Smart DENY owner override', () => {
-    const opts = approvalOptions({ allowPermanent: true, command: 'rm -rf /', description: 'blocked', smartDenied: true })
+    const opts = approvalOptions({
+      allowPermanent: true,
+      command: 'rm -rf /',
+      description: 'blocked',
+      smartDenied: true
+    })
 
     expect(opts).toEqual(['once', 'deny'])
     expect(approvalAction('2', {}, 0, opts)).toEqual({ kind: 'choose', choice: 'deny' })
@@ -76,5 +81,17 @@ describe('approvalAction — pure key dispatch for ApprovalPrompt', () => {
         description: 'blocked'
       })
     ).toEqual(['once', 'deny'])
+  })
+
+  it('falls back safely when gateway choices contain no supported option', () => {
+    const req = {
+      allowPermanent: false,
+      choices: ['later', 'never'],
+      command: 'echo ok',
+      description: 'unsupported choices'
+    }
+
+    expect(approvalOptions(req)).toEqual(['once', 'session', 'deny'])
+    expect(approvalAction('', { return: true }, 0, [])).toEqual({ kind: 'noop' })
   })
 })

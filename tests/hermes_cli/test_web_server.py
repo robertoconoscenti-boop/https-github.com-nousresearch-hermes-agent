@@ -3645,6 +3645,12 @@ class TestBuildSchemaFromConfig:
             assert "options" in entry
             assert "local" in entry["options"]
 
+    def test_boolean_override_uses_frontend_schema_type(self):
+        """Boolean overrides must render as switches rather than text inputs."""
+        from hermes_cli.web_server import CONFIG_SCHEMA
+
+        assert CONFIG_SCHEMA["updates.refresh_cua_driver"]["type"] == "boolean"
+
     def test_memory_provider_field_present_as_select(self):
         """memory.provider must stay in the config schema.
 
@@ -6514,6 +6520,22 @@ class TestDashboardPluginManifestExtensions:
         assert entry["slots"] == []
         assert "hidden" not in entry["tab"]
         assert "override" not in entry["tab"]
+
+    def test_label_key_carried_through(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+        self._write_plugin(tmp_path, "localized-nav", {
+            "name": "localized-nav",
+            "label": "Localized Nav",
+            "labelKey": "kanban",
+            "tab": {"path": "/localized-nav"},
+            "entry": "dist/index.js",
+        })
+        from hermes_cli import web_server
+        web_server._dashboard_plugins_cache = None
+        plugins = web_server._get_dashboard_plugins(force_rescan=True)
+        entry = next(p for p in plugins if p["name"] == "localized-nav")
+        assert entry["label"] == "Localized Nav"
+        assert entry["labelKey"] == "kanban"
 
     def test_slots_filters_non_string_entries(self, tmp_path, monkeypatch):
         monkeypatch.setenv("HERMES_HOME", str(tmp_path))

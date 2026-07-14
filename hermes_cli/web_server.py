@@ -732,7 +732,7 @@ _SCHEMA_OVERRIDES: Dict[str, Dict[str, Any]] = {
         "options": ["stash", "discard"],
     },
     "updates.refresh_cua_driver": {
-        "type": "bool",
+        "type": "boolean",
         "description": (
             "Refresh an already-installed cua-driver during hermes update. "
             "Disable this on non-admin macOS accounts where /Applications is "
@@ -16408,6 +16408,7 @@ def _discover_dashboard_plugins() -> list:
                 plugins.append({
                     "name": name,
                     "label": data.get("label", name),
+                    "labelKey": data.get("labelKey"),
                     "description": data.get("description", ""),
                     "icon": data.get("icon", "Puzzle"),
                     "version": data.get("version", "0.0.0"),

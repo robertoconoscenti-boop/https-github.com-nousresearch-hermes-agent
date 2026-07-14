@@ -84,17 +84,38 @@ def test_normalize_lang_accepts_supported():
 
 
 def test_normalize_lang_accepts_aliases():
-    assert i18n._normalize_lang("chinese") == "zh"
-    assert i18n._normalize_lang("zh-CN") == "zh"
+    assert i18n.normalize_language("chinese") == "zh"
+    assert i18n._normalize_lang("simplified-chinese") == "zh"
+    assert i18n._normalize_lang("Simplified Chinese") == "zh"
+    assert i18n._normalize_lang("traditional-chinese") == "zh-hant"
     assert i18n._normalize_lang("Deutsch") == "de"
     assert i18n._normalize_lang("español") == "es"
     assert i18n._normalize_lang("jp") == "ja"
+    assert i18n._normalize_lang("日本語") == "ja"
+    assert i18n._normalize_lang("한국어") == "ko"
     assert i18n._normalize_lang("Ukrainian") == "uk"
     assert i18n._normalize_lang("uk-UA") == "uk"
     assert i18n._normalize_lang("ua") == "uk"
     assert i18n._normalize_lang("Turkish") == "tr"
     assert i18n._normalize_lang("tr-TR") == "tr"
     assert i18n._normalize_lang("türkçe") == "tr"
+    assert i18n._normalize_lang("turkce") == "tr"
+    assert i18n._normalize_lang("francais") == "fr"
+    assert i18n._normalize_lang("brazilian") == "pt"
+    assert i18n._normalize_lang("pt_BR") == "pt"
+
+
+def test_normalize_lang_keeps_protocol_compatibility_internal_to_chinese_language_options():
+    assert i18n._normalize_lang("zh-CN") == "zh"
+    assert i18n._normalize_lang("zh_Hans") == "zh"
+    assert i18n._normalize_lang("zh-SG") == "zh"
+    assert i18n._normalize_lang("zh-TW") == "zh-hant"
+    assert i18n._normalize_lang("zh_HK") == "zh-hant"
+    assert i18n._normalize_lang("zh-MO") == "zh-hant"
+
+
+def test_normalize_lang_does_not_infer_chinese_language_from_extra_zh_values():
+    assert i18n._normalize_lang("zh-extra") == "en"
 
 
 def test_normalize_lang_unknown_falls_back():
@@ -116,12 +137,25 @@ def test_env_var_normalized(monkeypatch):
     assert i18n.get_language() == "zh"
 
 
+def test_config_language_refreshes_without_process_restart(monkeypatch):
+    """The central config cache, rather than an i18n lifetime cache, owns refresh."""
+    from hermes_cli import config as config_module
+
+    current = {"display": {"language": "en"}}
+    monkeypatch.delenv("HERMES_LANGUAGE", raising=False)
+    monkeypatch.setattr(config_module, "load_config_readonly", lambda: current)
+
+    assert i18n.get_language() == "en"
+    current = {"display": {"language": "zh"}}
+    assert i18n.get_language() == "zh"
+
+
 def test_default_when_nothing_set(monkeypatch):
     """With no env var and no config override, falls back to English."""
     monkeypatch.delenv("HERMES_LANGUAGE", raising=False)
-    # Force config lookup to return None -- patch the cached reader.
+    # Force config lookup to return None.
     i18n.reset_language_cache()
-    monkeypatch.setattr(i18n, "_config_language_cached", lambda: None)
+    monkeypatch.setattr(i18n, "_configured_language", lambda: None)
     assert i18n.get_language() == "en"
 
 

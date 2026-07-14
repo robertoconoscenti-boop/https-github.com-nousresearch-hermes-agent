@@ -2,9 +2,9 @@
 
 Scope (thin slice, by design): only the highest-impact static strings shown
 to the user by Hermes itself -- approval prompts, a handful of gateway slash
-command replies, restart-drain notices.  Agent-generated output, log lines,
-error tracebacks, tool outputs, and slash-command descriptions all stay in
-English.
+command replies, and restart-drain notices. Agent-generated output, log lines,
+error tracebacks, and tool outputs stay outside this catalog; each UI owns its
+additional presentation catalog and uses the same locale normalization contract.
 
 Catalog files live under ``locales/<lang>.yaml`` at the repo root.  Each
 catalog is a flat dict keyed by dotted paths (e.g. ``approval.choose`` or
@@ -25,7 +25,7 @@ Language resolution order:
     3. ``display.language`` from config.yaml
     4. ``"en"`` (baseline)
 
-Supported languages: en, zh, ja, de, es, fr, tr, uk.  Unknown values fall back to en.
+Supported languages: en, zh, zh-hant, ja, de, es, fr, tr, uk, af, ko, it, ga, pt, ru, hu.  Unknown values fall back to en.
 """
 
 from __future__ import annotations
@@ -34,7 +34,6 @@ import logging
 import os
 import sysconfig
 import threading
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -46,23 +45,20 @@ SUPPORTED_LANGUAGES: tuple[str, ...] = (
 )
 DEFAULT_LANGUAGE = "en"
 
-# Accept a few natural aliases so users who type "chinese" / "zh-CN" / "jp"
+# Accept a few natural aliases so users who type "chinese" / "simplified-chinese" / "jp"
 # get the right catalog instead of silently falling back to English.
 _LANGUAGE_ALIASES: dict[str, str] = {
     "english": "en", "en-us": "en", "en-gb": "en",
-    # Simplified Chinese — explicit codes route here; bare "chinese" / "mandarin"
-    # also default to Simplified since that's the larger user base.
-    "chinese": "zh", "mandarin": "zh", "zh-cn": "zh", "zh-hans": "zh", "zh-sg": "zh",
-    # Traditional Chinese — distinct catalog.  Cover Taiwan / Hong Kong / Macau
-    # locale tags plus the common "traditional" alias.
-    "traditional-chinese": "zh-hant", "traditional_chinese": "zh-hant",
-    "zh-tw": "zh-hant", "zh-hk": "zh-hant", "zh-mo": "zh-hant",
-    "japanese": "ja", "jp": "ja", "ja-jp": "ja",
+    # Chinese is exposed as two independent product language choices:
+    # Simplified Chinese and Traditional Chinese. Neither is region-bound.
+    "chinese": "zh", "mandarin": "zh", "simplified-chinese": "zh",
+    "traditional-chinese": "zh-hant",
+    "japanese": "ja", "日本語": "ja", "jp": "ja", "ja-jp": "ja",
     "german": "de", "deutsch": "de", "de-de": "de", "de-at": "de", "de-ch": "de",
     "spanish": "es", "español": "es", "espanol": "es", "es-es": "es", "es-mx": "es", "es-ar": "es",
-    "french": "fr", "français": "fr", "france": "fr", "fr-fr": "fr", "fr-be": "fr", "fr-ca": "fr", "fr-ch": "fr",
+    "french": "fr", "français": "fr", "francais": "fr", "france": "fr", "fr-fr": "fr", "fr-be": "fr", "fr-ca": "fr", "fr-ch": "fr",
     "ukrainian": "uk", "ukrainisch": "uk", "українська": "uk", "uk-ua": "uk", "ua": "uk",
-    "turkish": "tr", "türkçe": "tr", "tr-tr": "tr",
+    "turkish": "tr", "turkce": "tr", "türkçe": "tr", "tr-tr": "tr",
     # Afrikaans — South African Dutch-derived language; "af-ZA" is the common BCP-47 tag.
     "afrikaans": "af", "af-za": "af",
     # Korean
@@ -79,6 +75,14 @@ _LANGUAGE_ALIASES: dict[str, str] = {
     "russian": "ru", "русский": "ru", "ru-ru": "ru",
     # Hungarian
     "hungarian": "hu", "magyar": "hu", "hu-hu": "hu",
+}
+
+# External protocols and historical configuration may supply region-tagged
+# locale values. Keep that compatibility isolated from the canonical product
+# language registry and user-facing language choices.
+_INTERNAL_COMPATIBILITY_ALIASES: dict[str, str] = {
+    "zh-cn": "zh", "zh-hans": "zh", "zh-sg": "zh",
+    "zh-tw": "zh-hant", "zh-hk": "zh-hant", "zh-mo": "zh-hant",
 }
 
 _catalog_cache: dict[str, dict[str, str]] = {}
@@ -138,28 +142,40 @@ def _locales_dir() -> Path:
     return source_dir
 
 
-def _normalize_lang(value: Any) -> str:
+def normalize_language(value: Any) -> str:
     """Normalize a user-supplied language value to a supported code.
 
     Accepts supported codes directly, common aliases (``chinese`` -> ``zh``),
-    and case-insensitive regional tags (``zh-CN`` -> ``zh``).  Returns the
+    and explicit Chinese language choices (``simplified-chinese`` -> ``zh``).
+    Returns the
     default language for unknown values.
     """
     if not isinstance(value, str):
         return DEFAULT_LANGUAGE
-    key = value.strip().lower()
+    key = "-".join(value.strip().lower().replace("_", "-").split())
     if not key:
         return DEFAULT_LANGUAGE
     if key in SUPPORTED_LANGUAGES:
         return key
     if key in _LANGUAGE_ALIASES:
         return _LANGUAGE_ALIASES[key]
-    # Try stripping a region suffix (e.g. "pt-br" -> "pt" won't be supported,
-    # but "zh-CN" -> "zh" will).
+    if key in _INTERNAL_COMPATIBILITY_ALIASES:
+        return _INTERNAL_COMPATIBILITY_ALIASES[key]
+    # Chinese is limited to two explicit language choices here. Do not collapse
+    # extra zh-* values to Simplified/Traditional.
+    if key.startswith("zh-"):
+        return DEFAULT_LANGUAGE
+
+    # Try stripping a region suffix (e.g. "pt-br" -> "pt").
     base = key.split("-", 1)[0]
     if base in SUPPORTED_LANGUAGES:
         return base
     return DEFAULT_LANGUAGE
+
+
+# Backward-compatible private name retained for existing internal tests and
+# callers while cross-module consumers use the public boundary above.
+_normalize_lang = normalize_language
 
 
 def _load_catalog(lang: str) -> dict[str, str]:
@@ -207,18 +223,16 @@ def _flatten_into(node: Any, prefix: str, out: dict[str, str]) -> None:
     # Non-string, non-dict leaves are ignored -- catalogs are text-only.
 
 
-@lru_cache(maxsize=1)
-def _config_language_cached() -> str | None:
-    """Read ``display.language`` from config.yaml once per process.
+def _configured_language() -> str | None:
+    """Read the current ``display.language`` through the central config cache.
 
-    Cached because ``t()`` is called in hot paths (every approval prompt,
-    every gateway reply) and re-reading YAML each call would be wasteful.
-    ``reset_language_cache()`` clears this when config changes at runtime
-    (e.g. after the setup wizard).
+    ``load_config_readonly()`` owns the mtime-aware cache and avoids a deepcopy
+    on cache hits. Keeping a second process-lifetime cache here would prevent a
+    running gateway from observing Dashboard language changes.
     """
     try:
-        from hermes_cli.config import load_config
-        cfg = load_config()
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly()
         lang = (cfg.get("display") or {}).get("language")
         if lang:
             return _normalize_lang(lang)
@@ -228,12 +242,11 @@ def _config_language_cached() -> str | None:
 
 
 def reset_language_cache() -> None:
-    """Invalidate cached language resolution and catalogs.
+    """Invalidate locale catalogs loaded by this process.
 
-    Call after :func:`hermes_cli.config.save_config` if a running process
-    needs to pick up a changed ``display.language`` without restart.
+    Language configuration is already refreshed by the central mtime-aware
+    config cache; this hook remains useful for tests and catalog updates.
     """
-    _config_language_cached.cache_clear()
     with _catalog_lock:
         _catalog_cache.clear()
 
@@ -243,7 +256,7 @@ def get_language() -> str:
     env_lang = os.environ.get("HERMES_LANGUAGE")
     if env_lang:
         return _normalize_lang(env_lang)
-    cfg_lang = _config_language_cached()
+    cfg_lang = _configured_language()
     if cfg_lang:
         return cfg_lang
     return DEFAULT_LANGUAGE
@@ -296,6 +309,7 @@ def t(key: str, lang: str | None = None, **format_kwargs: Any) -> str:
 __all__ = [
     "SUPPORTED_LANGUAGES",
     "DEFAULT_LANGUAGE",
+    "normalize_language",
     "t",
     "get_language",
     "reset_language_cache",
