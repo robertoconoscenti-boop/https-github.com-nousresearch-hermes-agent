@@ -55,7 +55,10 @@ def test_installed_wheel_renders_i18n_strings(tmp_path):
     #    same-version no-op.
     venv_dir = tmp_path / "venv"
     venv.create(venv_dir, with_pip=True)
-    vpy = venv_dir / "bin" / "python"
+    if sys.platform == "win32":
+        vpy = venv_dir / "Scripts" / "python.exe"
+    else:
+        vpy = venv_dir / "bin" / "python"
     subprocess.run([str(vpy), "-m", "pip", "install", "-q", "pyyaml"], check=True, timeout=300)
     subprocess.run(
         [str(vpy), "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", wheel],
@@ -75,7 +78,11 @@ def test_installed_wheel_renders_i18n_strings(tmp_path):
         "and s != 'gateway.status.header') else 1)"
     )
     env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "HERMES_BUNDLED_LOCALES")}
-    env["PATH"] = f"{venv_dir / 'bin'}:{env['PATH']}"
+    env["PYTHONIOENCODING"] = "utf-8"
+    if sys.platform == "win32":
+        env["PATH"] = f"{venv_dir / 'Scripts'}{os.pathsep}{env['PATH']}"
+    else:
+        env["PATH"] = f"{venv_dir / 'bin'}{os.pathsep}{env['PATH']}"
     env["VIRTUAL_ENV"] = str(venv_dir)
     run = subprocess.run(
         [str(vpy), "-c", probe],
