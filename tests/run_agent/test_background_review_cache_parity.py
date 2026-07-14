@@ -193,6 +193,7 @@ def test_review_fork_inherits_parent_toolset_config():
     import run_agent
 
     agent = _make_agent_stub(run_agent.AIAgent)
+    agent.responses_transport = "websocket-cached"
 
     captured = {}
 
@@ -200,6 +201,7 @@ def test_review_fork_inherits_parent_toolset_config():
         def __init__(self, *args, **kwargs):
             captured["enabled_toolsets"] = kwargs.get("enabled_toolsets")
             captured["disabled_toolsets"] = kwargs.get("disabled_toolsets")
+            captured["responses_transport"] = kwargs.get("responses_transport")
             self._cached_system_prompt = None
             self._memory_write_origin = None
             self._memory_write_context = None
@@ -236,4 +238,8 @@ def test_review_fork_inherits_parent_toolset_config():
     assert captured.get("disabled_toolsets") == agent.disabled_toolsets, (
         f"disabled_toolsets mismatch: {captured.get('disabled_toolsets')!r} "
         f"vs expected {agent.disabled_toolsets!r}"
+    )
+    assert captured.get("responses_transport") == "sse", (
+        "A review fork sharing the foreground session_id must keep an isolated "
+        "transport lifecycle so close() cannot retire the foreground WebSocket."
     )
