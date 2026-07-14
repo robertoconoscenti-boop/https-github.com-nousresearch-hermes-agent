@@ -15696,6 +15696,42 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
 # Main Entry Point
 # ============================================================================
 
+def _single_query_failure_exit_code(result: object) -> int:
+    """Return the automation exit code and preserve kanban billing detail."""
+    if not isinstance(result, dict) or not result.get("failed"):
+        return 0
+
+    task_id = os.environ.get("HERMES_KANBAN_TASK", "").strip()
+    if not task_id:
+        return 1
+
+    try:
+        from hermes_cli.kanban_db import (
+            kanban_worker_exit_code_for_failure,
+            record_kanban_worker_failure_error,
+        )
+
+        failure_reason = result.get("failure_reason")
+        exit_code = kanban_worker_exit_code_for_failure(failure_reason)
+        if failure_reason == "billing":
+            try:
+                record_kanban_worker_failure_error(
+                    task_id,
+                    os.environ.get("HERMES_KANBAN_CLAIM_LOCK", ""),
+                    result.get("error"),
+                )
+            except Exception as persist_exc:
+                # Preserve the sentinel even when the best-effort detail write
+                # loses a DB race or the board is unavailable.
+                logger.debug(
+                    "kanban worker failure detail persistence failed: %s",
+                    persist_exc,
+                )
+        return exit_code
+    except Exception:
+        return 1
+
+
 def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
     """Drive a kanban goal_mode worker through the Ralph-style goal loop.
 
@@ -16243,8 +16279,9 @@ def main(
                         #
                         # Kanban workers get a special case keyed on the run's
                         # classified ``failure_reason`` so the dispatcher can tell a
-                        # transient throttle from a hard wall (it only sees the exit
-                        # code, not the error text):
+                        # transient throttle from a hard wall. The exit code carries
+                        # the category; hard-billing workers also persist the actual
+                        # provider error on their active run before exiting:
                         #   - ``rate_limit`` -> EX_TEMPFAIL sentinel -> released back to
                         #     ``ready`` WITHOUT counting a failure and cheap-probed on
                         #     a cooldown (a 5-hour quota window can't trip the breaker).
@@ -16252,20 +16289,7 @@ def main(
                         #     the cause surfaced; retrying/probing a depleted balance
                         #     just burns paid requests and loops forever (#41805).
                         # Non-kanban runs keep the plain 0/1 contract wrappers expect.
-                        _exit_code = 0
-                        if isinstance(result, dict) and result.get("failed"):
-                            _exit_code = 1
-                            if os.environ.get("HERMES_KANBAN_TASK"):
-                                try:
-                                    from hermes_cli.kanban_db import (
-                                        kanban_worker_exit_code_for_failure,
-                                    )
-                                    _exit_code = kanban_worker_exit_code_for_failure(
-                                        result.get("failure_reason")
-                                    )
-                                except Exception:
-                                    _exit_code = 1
-                        sys.exit(_exit_code)
+                        sys.exit(_single_query_failure_exit_code(result))
 
                 # Exit with error code if credentials or agent init fails
                 sys.exit(1)

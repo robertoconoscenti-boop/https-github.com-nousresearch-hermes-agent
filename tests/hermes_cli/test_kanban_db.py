@@ -1016,6 +1016,7 @@ def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
 
     with kb.connect() as conn:
         host = _kb._claimer_id().split(":", 1)[0]
+        claim_lock = f"{host}:w0"
         tid = kb.create_task(
             conn,
             title="billing-wall",
@@ -1025,11 +1026,23 @@ def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
 
         pid = 41806
         conn.execute(
-            "UPDATE tasks SET status='running', worker_pid=?, "
-            "claim_lock=? WHERE id=?",
-            (pid, f"{host}:w0", tid),
+            "UPDATE tasks SET status='ready' WHERE id=?",
+            (tid,),
         )
         conn.commit()
+        assert kb.claim_task(conn, tid, claimer=claim_lock) is not None
+        _kb._set_worker_pid(conn, tid, pid)
+
+        provider_error = (
+            "HTTP 429: Insufficient balance or no resource package. "
+            "Please recharge."
+        )
+        assert not kb.record_kanban_worker_failure_error(
+            tid, f"{host}:stale", "must not overwrite the active claim"
+        )
+        assert kb.record_kanban_worker_failure_error(
+            tid, claim_lock, provider_error
+        )
         _kb._record_worker_exit(
             pid, _exited_status(_kb.KANBAN_BILLING_BLOCKER_EXIT_CODE)
         )
@@ -1059,8 +1072,7 @@ def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
         assert spawned_ids == []
         # Cause is surfaced (not a bare 'pid not alive') and matches the
         # respawn-blocker vocabulary.
-        assert task.last_failure_error
-        assert "billing" in task.last_failure_error.lower()
+        assert task.last_failure_error == provider_error
         assert kb._RESPAWN_BLOCKER_RE.search(task.last_failure_error)
 
         blocked_events = [
@@ -1069,6 +1081,10 @@ def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
         ]
         assert blocked_events
         assert blocked_events[-1].payload["source"] == "billing_blocked"
+        assert blocked_events[-1].payload["reason"] == provider_error
+
+        runs = kb.list_runs(conn, tid)
+        assert runs[-1].error == provider_error
 
         # The explicit block is sticky on subsequent dispatcher ticks too;
         # only an operator unblock may retry after credits are restored.

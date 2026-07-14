@@ -200,6 +200,34 @@ def test_human_single_query_main_finalizes_after_query(monkeypatch):
     ]
 
 
+def test_kanban_billing_failure_preserves_error_and_uses_sentinel(monkeypatch):
+    import cli as cli_mod
+    from hermes_cli import kanban_db as kb
+
+    calls = []
+    provider_error = "HTTP 429: Insufficient balance. Please recharge."
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_billing")
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "host:worker")
+    monkeypatch.setattr(
+        kb,
+        "record_kanban_worker_failure_error",
+        lambda task_id, claim_lock, error: calls.append(
+            (task_id, claim_lock, error)
+        ) or True,
+    )
+
+    exit_code = cli_mod._single_query_failure_exit_code(
+        {
+            "failed": True,
+            "failure_reason": "billing",
+            "error": provider_error,
+        }
+    )
+
+    assert exit_code == kb.KANBAN_BILLING_BLOCKER_EXIT_CODE
+    assert calls == [("t_billing", "host:worker", provider_error)]
+
+
 def test_quiet_single_query_main_finalizes_while_preserving_exit_code(monkeypatch):
     calls = []
 

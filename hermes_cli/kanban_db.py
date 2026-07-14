@@ -268,6 +268,55 @@ def kanban_worker_exit_code_for_failure(failure_reason: "Optional[str]") -> int:
     return 1
 
 
+def record_kanban_worker_failure_error(
+    task_id: str,
+    claim_lock: str,
+    error: "Optional[str]",
+) -> bool:
+    """Preserve a terminal worker error for dispatcher-side crash handling.
+
+    The worker and dispatcher are separate processes, so an exit sentinel can
+    carry the failure category but not the provider's actual message. Store the
+    truncated message on the active run (and task snapshot) before exit. The
+    claim-lock CAS prevents a stale worker from overwriting a newer attempt.
+
+    Returns ``True`` only when the active run for this exact claim was updated.
+    """
+    task_id = (task_id or "").strip()
+    claim_lock = (claim_lock or "").strip()
+    error_text = str(error or "").strip()[:500]
+    if not task_id or not claim_lock or not error_text:
+        return False
+
+    conn = connect()
+    try:
+        with write_txn(conn):
+            row = conn.execute(
+                "SELECT current_run_id FROM tasks "
+                "WHERE id = ? AND status = 'running' AND claim_lock = ?",
+                (task_id, claim_lock),
+            ).fetchone()
+            if row is None or row["current_run_id"] is None:
+                return False
+            run_id = int(row["current_run_id"])
+            cur = conn.execute(
+                "UPDATE task_runs SET error = ? "
+                "WHERE id = ? AND ended_at IS NULL AND claim_lock = ?",
+                (error_text, run_id, claim_lock),
+            )
+            if cur.rowcount != 1:
+                return False
+            conn.execute(
+                "UPDATE tasks SET last_failure_error = ? "
+                "WHERE id = ? AND status = 'running' AND claim_lock = ? "
+                "AND current_run_id = ?",
+                (error_text, task_id, claim_lock, run_id),
+            )
+            return True
+    finally:
+        conn.close()
+
+
 def _resolve_crash_grace_seconds() -> int:
     """Return the crash-detection grace period in seconds.
 
@@ -6669,8 +6718,10 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # (task_id, pid, claimer, protocol_violation, error_text)
     with write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
-            "WHERE status = 'running' AND worker_pid IS NOT NULL"
+            "SELECT t.id, t.worker_pid, t.claim_lock, t.started_at, "
+            "r.error AS worker_failure_error FROM tasks AS t "
+            "LEFT JOIN task_runs AS r ON r.id = t.current_run_id "
+            "WHERE t.status = 'running' AND t.worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
         for row in rows:
@@ -6741,7 +6792,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 # times against a depleted balance first.
                 protocol_violation = False
                 billing_blocked = True
-                error_text = (
+                preserved_error = str(row["worker_failure_error"] or "").strip()
+                error_text = preserved_error or (
                     f"pid {pid} exited on a hard billing/quota wall "
                     f"(insufficient balance or account limit) — auto-blocked; "
                     f"resolve billing/credits then unblock the task"
