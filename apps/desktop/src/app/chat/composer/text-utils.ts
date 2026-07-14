@@ -7,8 +7,9 @@ export interface TriggerState {
 }
 
 // `@` triggers stop at the first whitespace — `@file:path` and `@diff` are
-// single tokens. `/` triggers keep going so the popover stays live while the
-// user types args (`/personality alic` → arg completer suggests `alice`).
+// single tokens. `/` triggers only at the start of the composer and keep going
+// so the popover stays live while the user types args (`/personality alic` →
+// arg completer suggests `alice`).
 // Restricting the slash command name to `[a-zA-Z][\w-]*` avoids matching file
 // paths like `src/foo/bar`.
 //
