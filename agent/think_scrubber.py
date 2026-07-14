@@ -58,6 +58,8 @@ from __future__ import annotations
 
 from typing import Tuple
 
+from agent.harmony_scrub import HarmonyStreamGate
+
 __all__ = ["StreamingThinkScrubber"]
 
 
@@ -96,12 +98,16 @@ class StreamingThinkScrubber:
         self._in_block: bool = False
         self._buf: str = ""
         self._last_emitted_ended_newline: bool = True
+        # Front stage: suppress a leaked harmony reasoning prefix before the
+        # tag machine ever sees it (the leak has no <think>-style tags).
+        self._harmony = HarmonyStreamGate()
 
     def reset(self) -> None:
         """Reset all state.  Call at the top of every new turn."""
         self._in_block = False
         self._buf = ""
         self._last_emitted_ended_newline = True
+        self._harmony.reset()
 
     def feed(self, text: str) -> str:
         """Feed one delta; return the scrubbed visible portion.
@@ -112,6 +118,16 @@ class StreamingThinkScrubber:
         """
         if not text:
             return ""
+        # Front stage — harmony reasoning-leak suppression. While the gate is
+        # watching/suppressing it holds text back (returns ""); once resolved it
+        # hands the answer tail to the tag machine below. Inactive after that.
+        if self._harmony.active:
+            passthrough, done = self._harmony.feed(text)
+            if not done:
+                return ""
+            text = passthrough
+            if not text:
+                return ""
         buf = self._buf + text
         self._buf = ""
         out: list[str] = []
@@ -209,18 +225,25 @@ class StreamingThinkScrubber:
         truncated answer.  Otherwise the held-back partial-tag tail is
         emitted verbatim (it turned out not to be a real tag prefix).
         """
+        out = ""
+        # Release any harmony-gate leftover into the tag machine first (a watch
+        # buffer that never resolved, or a benign bare-word "Analysis:" answer).
+        if self._harmony.active:
+            leftover = self._harmony.flush()  # gate → done
+            if leftover:
+                out += self.feed(leftover)
         if self._in_block:
             self._buf = ""
             self._in_block = False
-            return ""
+            return out
         tail = self._buf
         self._buf = ""
         if not tail:
-            return ""
+            return out
         tail = self._strip_orphan_close_tags(tail)
         if tail:
             self._last_emitted_ended_newline = tail.endswith("\n")
-        return tail
+        return out + tail
 
     # ── internal helpers ───────────────────────────────────────────────
 
