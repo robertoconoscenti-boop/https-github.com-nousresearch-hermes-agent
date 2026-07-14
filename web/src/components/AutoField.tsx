@@ -2,17 +2,29 @@ import { Select, SelectOption } from "@nous-research/ui/ui/components/select";
 import { Switch } from "@nous-research/ui/ui/components/switch";
 import { Input } from "@nous-research/ui/ui/components/input";
 import { Label } from "@nous-research/ui/ui/components/label";
+import { useI18n } from "@/i18n";
+import { en } from "@/i18n/en";
+import {
+  configDescription,
+  configFieldLabel,
+} from "@/lib/config-labels";
 
 function FieldHint({ schema, schemaKey }: { schema: Record<string, unknown>; schemaKey: string }) {
+  const { t } = useI18n();
   const keyPath = schemaKey.includes(".") ? schemaKey : "";
   const description = schema.description ? String(schema.description) : "";
+  const translatedDescription = description
+    ? configDescription(schemaKey, description, t.config)
+    : "";
 
-  if (!keyPath && !description) return null;
+  if (!keyPath && !translatedDescription) return null;
 
   return (
     <div className="flex flex-col gap-0.5">
       {keyPath && <span className="text-xs font-mono text-text-tertiary">{keyPath}</span>}
-      {description && <span className="text-xs text-text-secondary">{description}</span>}
+      {translatedDescription && (
+        <span className="text-xs text-text-secondary">{translatedDescription}</span>
+      )}
     </div>
   );
 }
@@ -37,12 +49,17 @@ function NestedValueEditor({
   value: unknown;
   onChange: (v: unknown) => void;
 }) {
+  const { t } = useI18n();
+  const itemLabel = t.common.item ?? en.common.item!;
+
   if (isRecord(value)) {
     return (
       <div className="grid gap-2 border border-border p-2">
         {Object.entries(value).map(([subKey, subVal]) => (
           <div key={subKey} className="grid gap-1">
-            <Label className="text-xs text-muted-foreground">{subKey}</Label>
+            <Label className="text-xs text-muted-foreground">
+              {configFieldLabel(`${fieldKey}.${subKey}`, t.config)}
+            </Label>
             <NestedValueEditor
               fieldKey={`${fieldKey}.${subKey}`}
               value={subVal}
@@ -59,7 +76,9 @@ function NestedValueEditor({
       <div className="grid gap-2">
         {value.map((item, index) => (
           <div key={`${fieldKey}.${index}`} className="grid gap-1">
-            <Label className="text-xs text-muted-foreground">Item {index + 1}</Label>
+            <Label className="text-xs text-muted-foreground">
+              {itemLabel} {index + 1}
+            </Label>
             <NestedValueEditor
               fieldKey={`${fieldKey}.${index}`}
               value={item}
@@ -88,8 +107,8 @@ export function AutoField({
   value,
   onChange,
 }: AutoFieldProps) {
-  const rawLabel = schemaKey.split(".").pop() ?? schemaKey;
-  const label = rawLabel.replace(/_/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
+  const { t } = useI18n();
+  const label = configFieldLabel(schemaKey, t.config);
 
   if (isRecord(value) || (Array.isArray(value) && value.some((item) => isRecord(item)))) {
     return (
@@ -108,7 +127,11 @@ export function AutoField({
           <Label className="text-sm">{label}</Label>
           <FieldHint schema={schema} schemaKey={schemaKey} />
         </div>
-        <Switch checked={!!value} onCheckedChange={onChange} />
+        <Switch
+          checked={!!value}
+          onCheckedChange={onChange}
+          aria-label={label}
+        />
       </div>
     );
   }
@@ -122,7 +145,7 @@ export function AutoField({
         <Select value={String(value ?? "")} onValueChange={(v) => onChange(v)}>
           {options.map((opt) => (
             <SelectOption key={opt} value={opt}>
-              {opt || "(none)"}
+              {opt || `(${t.common.none})`}
             </SelectOption>
           ))}
         </Select>
@@ -183,7 +206,10 @@ export function AutoField({
                 .filter(Boolean),
             )
           }
-          placeholder="comma-separated values"
+          placeholder={
+            t.common.commaSeparatedValues ??
+            en.common.commaSeparatedValues!
+          }
         />
       </div>
     );

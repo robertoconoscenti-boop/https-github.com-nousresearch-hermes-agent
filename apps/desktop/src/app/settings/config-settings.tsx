@@ -66,6 +66,7 @@ function ConfigField({
 }) {
   const { t } = useI18n()
   const c = t.settings.config
+  const enumLabels = t.settings.enumValueLabels
 
   const label =
     fieldCopyForSchemaKey(t.settings.fieldLabels, schemaKey) ??
@@ -111,7 +112,7 @@ function ConfigField({
   if (schema.type === 'boolean') {
     return row(
       <div className="flex items-center justify-end">
-        <Switch checked={Boolean(value)} onCheckedChange={onChange} />
+        <Switch aria-label={label} checked={Boolean(value)} onCheckedChange={onChange} />
       </div>
     )
   }
@@ -124,14 +125,14 @@ function ConfigField({
         onValueChange={next => onChange(next === EMPTY_SELECT_VALUE ? '' : next)}
         value={String(value ?? '') || EMPTY_SELECT_VALUE}
       >
-        <SelectTrigger className={CONTROL_TEXT}>
+        <SelectTrigger aria-label={label} className={CONTROL_TEXT}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
           {selectOptions.map(option => (
             <SelectItem key={option || EMPTY_SELECT_VALUE} value={option || EMPTY_SELECT_VALUE}>
               {option
-                ? (optionLabels?.[option] ?? prettyName(option))
+                ? (optionLabels?.[option] ?? enumLabels?.[option] ?? prettyName(option))
                 : schemaKey === 'display.personality'
                   ? c.none
                   : c.noneParen}
@@ -145,6 +146,7 @@ function ConfigField({
   if (schema.type === 'number') {
     return row(
       <Input
+        aria-label={label}
         className={CONTROL_TEXT}
         onChange={e => {
           const raw = e.target.value
@@ -164,6 +166,7 @@ function ConfigField({
   if (schema.type === 'list') {
     return row(
       <Input
+        aria-label={label}
         className={CONTROL_TEXT}
         onChange={e =>
           onChange(
@@ -182,6 +185,7 @@ function ConfigField({
   if (typeof value === 'object' && value !== null) {
     return row(
       <Textarea
+        aria-label={label}
         className={cn('min-h-28 resize-y bg-background font-mono', CONTROL_TEXT)}
         onChange={e => {
           try {
@@ -203,6 +207,7 @@ function ConfigField({
   return row(
     isLong ? (
       <Textarea
+        aria-label={label}
         className={cn('min-h-24 resize-y bg-background', CONTROL_TEXT)}
         onChange={e => onChange(e.target.value)}
         placeholder={c.notSet}
@@ -210,6 +215,7 @@ function ConfigField({
       />
     ) : (
       <Input
+        aria-label={label}
         className={CONTROL_TEXT}
         onChange={e => onChange(e.target.value)}
         placeholder={c.notSet}

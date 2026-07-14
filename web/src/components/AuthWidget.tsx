@@ -25,11 +25,13 @@
 
 import { useEffect, useState } from "react";
 import { api, type AuthMeResponse } from "@/lib/api";
+import { useI18n } from "@/i18n";
 import { cn } from "@/lib/utils";
 import { LogOut } from "lucide-react";
 
 interface AuthWidgetProps {
   className?: string;
+  authRequired?: boolean;
 }
 
 /** Truncate ``user_id`` to fit a small UI without revealing the full
@@ -40,12 +42,14 @@ function truncateUserId(id: string): string {
   return `${id.slice(0, 14)}…`;
 }
 
-export function AuthWidget({ className }: AuthWidgetProps) {
+export function AuthWidget({ className, authRequired }: AuthWidgetProps) {
+  const { t } = useI18n();
   const [me, setMe] = useState<AuthMeResponse | null>(null);
   const [hidden, setHidden] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    if (authRequired !== true) return;
     let cancelled = false;
     api
       .getAuthMe()
@@ -65,14 +69,14 @@ export function AuthWidget({ className }: AuthWidgetProps) {
           setHidden(true);
           return;
         }
-        setError("auth status unavailable");
+        setError(t.app.authStatusUnavailable ?? "Auth status unavailable");
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [authRequired, t.app.authStatusUnavailable]);
 
-  if (hidden) return null;
+  if (hidden || authRequired === false) return null;
 
   if (error) {
     return (
@@ -122,14 +126,14 @@ export function AuthWidget({ className }: AuthWidgetProps) {
         className,
       )}
       role="status"
-      aria-label={`Logged in as ${label}`}
+      aria-label={`${t.app.loggedInAs ?? "Logged in as"} ${label}`}
     >
       <div className="flex min-w-0 flex-col">
         <span className="truncate font-mono text-foreground/90" title={me.user_id}>
           {label}
         </span>
         <span className="truncate text-muted-foreground/70">
-          via {me.provider}
+          {t.app.via ?? "via"} {me.provider}
         </span>
       </div>
       <button
@@ -140,8 +144,8 @@ export function AuthWidget({ className }: AuthWidgetProps) {
           "transition-colors hover:bg-current/10 hover:text-foreground",
           "focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-current/40",
         )}
-        aria-label="Log out"
-        title="Log out"
+        aria-label={t.app.logout ?? "Log out"}
+        title={t.app.logout ?? "Log out"}
       >
         <LogOut className="h-3.5 w-3.5" />
       </button>

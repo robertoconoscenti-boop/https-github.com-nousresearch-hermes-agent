@@ -1,9 +1,10 @@
+import { Direction } from 'radix-ui'
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 
 import { getHermesConfigRecord, type HermesConfigRecord, saveHermesConfig } from '@/hermes'
 
 import { TRANSLATIONS } from './catalog'
-import { DEFAULT_LOCALE, localeConfigValue, normalizeLocale } from './languages'
+import { DEFAULT_LOCALE, localeConfigValue, localeDirection, normalizeLocale } from './languages'
 import { setRuntimeI18nLocale } from './runtime'
 import type { Locale, Translations } from './types'
 
@@ -92,6 +93,13 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
   useEffect(() => {
     localeRef.current = locale
     setRuntimeI18nLocale(locale)
+
+    if (typeof document !== 'undefined') {
+      document.documentElement.lang = locale
+      document.documentElement.dir = localeDirection(locale)
+    }
+
+    window.hermesDesktop?.setApplicationLocale?.(locale)
   }, [locale])
 
   useEffect(() => {
@@ -175,7 +183,11 @@ export function I18nProvider({ children, configClient = defaultConfigClient, ini
     [configLoadError, isLoadingConfig, isSavingLocale, locale, saveError, setLocale]
   )
 
-  return <I18nContext.Provider value={value}>{children}</I18nContext.Provider>
+  return (
+    <Direction.Provider dir={localeDirection(locale)}>
+      <I18nContext.Provider value={value}>{children}</I18nContext.Provider>
+    </Direction.Provider>
+  )
 }
 
 export function useI18n(): I18nContextValue {

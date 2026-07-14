@@ -24,7 +24,6 @@ import {
   Wrench
 } from '@/lib/icons'
 import { exportSession } from '@/lib/session-export'
-import { fmtDateTime } from '@/lib/time'
 import { cn } from '@/lib/utils'
 import { upsertDesktopActionTask } from '@/store/activity'
 import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
@@ -56,7 +55,11 @@ interface CommandCenterViewProps {
   onOpenSession: (sessionId: string) => void
 }
 
-function formatTimestamp(value?: number | null): string {
+function localeTag(locale: string): string {
+  return locale === 'ar' ? 'ar-EG' : locale
+}
+
+function formatTimestamp(value: null | number | undefined, locale: string): string {
   if (!value) {
     return ''
   }
@@ -67,7 +70,7 @@ function formatTimestamp(value?: number | null): string {
     return ''
   }
 
-  return fmtDateTime.format(date)
+  return new Intl.DateTimeFormat(localeTag(locale), { dateStyle: 'medium', timeStyle: 'short' }).format(date)
 }
 
 function useDebouncedValue<T>(value: T, delayMs: number): T {
@@ -125,7 +128,7 @@ function EmptyPanel({ action, description, title }: { action?: ReactNode; descri
 }
 
 export function CommandCenterView({ initialSection, onClose, onDeleteSession, onOpenSession }: CommandCenterViewProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const cc = t.commandCenter
   const sessions = useStore($sessions)
   const pinnedSessionIds = useStore($pinnedSessionIds)
@@ -363,7 +366,7 @@ export function CommandCenterView({ initialSection, onClose, onDeleteSession, on
                             {sessionTitle(session)}
                           </div>
                           <div className="truncate text-[length:var(--conversation-caption-font-size)] text-(--ui-text-tertiary)">
-                            {formatTimestamp(session.last_active || session.started_at)}
+                            {formatTimestamp(session.last_active || session.started_at, locale)}
                           </div>
                         </button>
                         <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
@@ -499,6 +502,25 @@ export function CommandCenterView({ initialSection, onClose, onDeleteSession, on
   )
 }
 
+function formatTokens(value: null | number | undefined, locale: string): string {
+  const num = Number(value || 0)
+  const number = new Intl.NumberFormat(localeTag(locale), { maximumFractionDigits: 1 })
+
+  if (num >= 1_000_000) {
+    return locale === 'ar' ? `${number.format(num / 1_000_000)} مليون` : `${number.format(num / 1_000_000)}M`
+  }
+
+  if (num >= 1_000) {
+    return locale === 'ar' ? `${number.format(num / 1_000)} ألف` : `${number.format(num / 1_000)}K`
+  }
+
+  return num.toLocaleString(localeTag(locale))
+}
+
+function formatInteger(value: null | number | undefined, locale: string): string {
+  return Number(value ?? 0).toLocaleString(localeTag(locale))
+}
+
 interface UsagePanelProps {
   error: string
   loading: boolean
@@ -508,7 +530,7 @@ interface UsagePanelProps {
 }
 
 function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePanelProps) {
-  const { t } = useI18n()
+  const { locale, t } = useI18n()
   const cc = t.commandCenter
   const daily = useMemo(() => usage?.daily ?? [], [usage])
   const totals = usage?.totals
@@ -580,7 +602,8 @@ function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePanelProp
           </div>
         ) : (
           <>
-            <div className="flex h-24 items-end gap-px">
+            {/* Chart region is forced LTR so the time axis always flows left-to-right (standard for data viz under RTL); labels around it stay localized. */}
+            <div className="flex h-24 items-end gap-px" dir="ltr">
               {daily.map(entry => {
                 const inputH = Math.round(((entry.input_tokens || 0) / maxTokens) * 96)
                 const outputH = Math.round(((entry.output_tokens || 0) / maxTokens) * 96)
@@ -589,7 +612,11 @@ function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePanelProp
                   <div
                     className="group relative flex h-24 min-w-0 flex-1 flex-col justify-end"
                     key={entry.day}
-                    title={`${entry.day} · in ${compactNumber(entry.input_tokens)} · out ${compactNumber(entry.output_tokens)}`}
+                    title={cc.dayUsageTooltip(
+                      entry.day,
+                      formatTokens(entry.input_tokens, locale),
+                      formatTokens(entry.output_tokens, locale)
+                    )}
                   >
                     <div
                       className="w-full rounded-t-[1px] bg-[color:var(--dt-primary)]/50"
@@ -603,7 +630,7 @@ function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePanelProp
                 )
               })}
             </div>
-            <div className="mt-1 flex justify-between text-[0.6rem] text-(--ui-text-tertiary)">
+            <div className="mt-1 flex justify-between text-[0.6rem] text-(--ui-text-tertiary)" dir="ltr">
               <span>{daily[0]?.day}</span>
               <span>{daily[daily.length - 1]?.day}</span>
             </div>
@@ -626,7 +653,7 @@ function UsagePanel({ error, loading, onRefresh, period, usage }: UsagePanelProp
           rows={topSkills.slice(0, 6).map(entry => ({
             key: entry.skill,
             label: entry.skill,
-            value: cc.actions(compactNumber(entry.total_count))
+            value: cc.actions(formatInteger(entry.total_count, locale))
           }))}
           title={cc.topSkills}
         />
@@ -657,8 +684,13 @@ function UsageList({
         <ul>
           {rows.map(row => (
             <li className="flex items-center justify-between gap-2 py-1.5" key={row.key}>
-              <span className="min-w-0 truncate font-mono text-[0.7rem] text-foreground">{row.label}</span>
-              <span className="shrink-0 text-[0.65rem] text-(--ui-text-tertiary)">{row.value}</span>
+              {/* dir="ltr" isolates Latin identifiers and metric strings (e.g. "1.2M · $0.40") so bidi does not reorder their runs under RTL. */}
+              <span className="min-w-0 truncate font-mono text-[0.7rem] text-foreground" dir="ltr">
+                {row.label}
+              </span>
+              <span className="shrink-0 text-[0.65rem] text-(--ui-text-tertiary)" dir="ltr">
+                {row.value}
+              </span>
             </li>
           ))}
         </ul>
@@ -671,7 +703,10 @@ function UsageStat({ hint, label, value }: { hint?: string; label: string; value
   return (
     <div className="min-w-0">
       <div className="text-[0.625rem] font-medium uppercase tracking-[0.12em] text-(--ui-text-tertiary)">{label}</div>
-      <div className="mt-1 truncate text-base font-semibold tracking-tight text-foreground">{value}</div>
+      <div className="mt-1 truncate text-base font-semibold tracking-tight text-foreground">
+        {/* Inline LTR isolate keeps metric runs like "31.1M / 5K" from reordering under RTL without changing block alignment. */}
+        <span dir="ltr">{value}</span>
+      </div>
       {hint && <div className="mt-0.5 truncate text-[0.62rem] text-(--ui-text-tertiary)">{hint}</div>}
     </div>
   )

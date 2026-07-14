@@ -94,6 +94,7 @@ import ChatPage from "@/pages/ChatPage";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { useI18n } from "@/i18n";
+import { en } from "@/i18n/en";
 import type { Translations } from "@/i18n/types";
 import { PluginPage, PluginSlot, usePlugins } from "@/plugins";
 import type { PluginManifest } from "@/plugins";
@@ -167,7 +168,7 @@ const BUILTIN_NAV_REST: NavItem[] = [
     label: "Sessions",
     icon: MessageSquare,
   },
-  { path: "/files", label: "Files", icon: FolderOpen },
+  { path: "/files", labelKey: "files", label: "Files", icon: FolderOpen },
   {
     path: "/analytics",
     labelKey: "analytics",
@@ -184,14 +185,14 @@ const BUILTIN_NAV_REST: NavItem[] = [
   { path: "/cron", labelKey: "cron", label: "Cron", icon: Clock },
   { path: "/skills", labelKey: "skills", label: "Skills", icon: Package },
   { path: "/plugins", labelKey: "plugins", label: "Plugins", icon: Puzzle },
-  { path: "/mcp", label: "MCP", icon: Plug },
-  { path: "/channels", label: "Channels", icon: Radio },
-  { path: "/webhooks", label: "Webhooks", icon: Webhook },
-  { path: "/pairing", label: "Pairing", icon: ShieldCheck },
+  { path: "/mcp", labelKey: "mcp", label: "MCP", icon: Plug },
+  { path: "/channels", labelKey: "channels", label: "Channels", icon: Radio },
+  { path: "/webhooks", labelKey: "webhooks", label: "Webhooks", icon: Webhook },
+  { path: "/pairing", labelKey: "pairing", label: "Pairing", icon: ShieldCheck },
   { path: "/profiles", labelKey: "profiles", label: "Profiles", icon: Users },
   { path: "/config", labelKey: "config", label: "Config", icon: Settings },
   { path: "/env", labelKey: "keys", label: "Keys", icon: KeyRound },
-  { path: "/system", label: "System", icon: Wrench },
+  { path: "/system", labelKey: "system", label: "System", icon: Wrench },
   {
     path: "/docs",
     labelKey: "documentation",
@@ -230,9 +231,23 @@ function resolveIcon(name: string): ComponentType<{ className?: string }> {
   return ICON_MAP[name] ?? Puzzle;
 }
 
+function resolvePluginLabel(
+  manifest: PluginManifest,
+  t: Translations,
+): string {
+  if (manifest.name === "hermes-achievements") {
+    return t.achievements.navLabel ?? t.achievements.hero.title;
+  }
+  if (manifest.name === "kanban") {
+    return t.kanban.navLabel ?? t.kanban.board;
+  }
+  return manifest.label;
+}
+
 function buildNavItems(
   builtIn: NavItem[],
   manifests: PluginManifest[],
+  t: Translations,
 ): NavItem[] {
   const items = [...builtIn];
 
@@ -242,7 +257,7 @@ function buildNavItems(
 
     const pluginItem: NavItem = {
       path: manifest.tab.path,
-      label: manifest.label,
+      label: resolvePluginLabel(manifest, t),
       icon: resolveIcon(manifest.icon),
     };
 
@@ -269,8 +284,9 @@ function buildNavItems(
 function partitionSidebarNav(
   builtIn: NavItem[],
   manifests: PluginManifest[],
+  t: Translations,
 ): { coreItems: NavItem[]; pluginItems: NavItem[] } {
-  const merged = buildNavItems(builtIn, manifests);
+  const merged = buildNavItems(builtIn, manifests, t);
   const builtinPaths = new Set(builtIn.map((i) => i.path));
   const coreItems: NavItem[] = [];
   const pluginItems: NavItem[] = [];
@@ -436,8 +452,8 @@ export default function App() {
   }, [embeddedChat, showTokenAnalytics]);
 
   const sidebarNav = useMemo(
-    () => partitionSidebarNav(builtinNav, manifests),
-    [builtinNav, manifests],
+    () => partitionSidebarNav(builtinNav, manifests, t),
+    [builtinNav, manifests, t],
   );
   const routes = useMemo(
     () => buildRoutes(builtinRoutes, manifests),
@@ -449,9 +465,9 @@ export default function App() {
         .filter((m) => !m.tab.hidden)
         .map((m) => ({
           path: m.tab.override ?? m.tab.path,
-          label: m.label,
+          label: resolvePluginLabel(m, t),
         })),
-    [manifests],
+    [manifests, t],
   );
 
   const layoutVariant = theme.layoutVariant ?? "standard";
@@ -545,17 +561,24 @@ export default function App() {
             id="app-sidebar"
             aria-label={t.app.navigation}
             className={cn(
-              "fixed top-0 left-0 z-50 flex h-dvh max-h-dvh w-64 min-h-0 flex-col font-sans",
-              "border-r border-current/20",
+              "fixed top-0 start-0 z-50 flex h-dvh max-h-dvh w-64 min-h-0 flex-col font-sans",
+              "border-e border-current/20",
               "bg-background-base",
               "transition-[transform] duration-200 ease-[cubic-bezier(0.23,1,0.32,1)]",
-              mobileOpen ? "translate-x-0" : "-translate-x-full",
+              // RTL anchors the sidebar to the right edge, so the off-canvas
+              // slide flips direction. Scoped below lg so the desktop
+              // lg:translate-x-0 never has to fight it.
+              mobileOpen
+                ? "translate-x-0"
+                : "-translate-x-full rtl:max-lg:translate-x-full",
               "lg:sticky lg:top-0 lg:translate-x-0 lg:shrink-0 lg:overflow-hidden",
               "lg:transition-[width] lg:duration-300 lg:ease-[cubic-bezier(0.23,1,0.32,1)]",
               collapsed && "lg:w-14",
             )}
             style={{
-              background: "var(--component-sidebar-background)",
+              background: mobileOpen
+                ? "var(--background-base)"
+                : "var(--component-sidebar-background)",
               clipPath: "var(--component-sidebar-clip-path)",
               borderImage: "var(--component-sidebar-border-image)",
             }}
@@ -576,9 +599,7 @@ export default function App() {
                 <PluginSlot name="header-left" />
 
                 <Typography className="font-bold text-[1.125rem] leading-[0.95] tracking-[0.0525rem] text-midground uppercase">
-                  Hermes
-                  <br />
-                  Agent
+                  {t.app.brand}
                 </Typography>
               </div>
 
@@ -710,7 +731,7 @@ export default function App() {
                 isDesktopCollapsed && "lg:hidden",
               )}
             >
-              <AuthWidget />
+              <AuthWidget authRequired={sidebarStatus?.auth_required} />
               <SidebarFooter status={sidebarStatus} />
             </div>
           </aside>
@@ -761,7 +782,7 @@ export default function App() {
                       >
                         <div className="flex items-center gap-2 text-sm text-muted-foreground">
                           <Spinner />
-                          <span>Loading chat…</span>
+                          <span>{t.chatPage?.loading ?? "Loading chat…"}</span>
                         </div>
                       </div>
                     ) : null
@@ -935,14 +956,23 @@ function SidebarSystemActions({
     if (updateConfirmInfo?.behind && updateConfirmInfo.behind > 0) {
       const cmd = updateConfirmInfo.update_command;
       const n = updateConfirmInfo.behind;
-      return `This will run 'hermes update' (${cmd}) and pull ${n} new commit${n === 1 ? "" : "s"}. The gateway restarts when the update finishes; the current session keeps its prompt cache until then.`;
+      const template =
+        t.systemPage?.updateDialogBehind ??
+        en.systemPage!.updateDialogBehind;
+      return template
+        .replace("{command}", cmd)
+        .replace("{count}", String(n));
     }
     const cmd = updateConfirmInfo?.update_command ?? "hermes update";
     return (
       t.status.updateHermesConfirmMessage ??
       `This will run 'hermes update' (${cmd}) and restart the gateway when it finishes.`
     );
-  }, [t.status.updateHermesConfirmMessage, updateConfirmInfo]);
+  }, [
+    t.status.updateHermesConfirmMessage,
+    t.systemPage?.updateDialogBehind,
+    updateConfirmInfo,
+  ]);
 
   const items: SystemActionItem[] = [
     {
@@ -1256,7 +1286,13 @@ function GatewayDot({ collapsed, status, tooltipWarmRef }: GatewayDotProps) {
 function SidebarTooltip({ anchor, label, warmRef }: SidebarTooltipProps) {
   const rect = anchor.getBoundingClientRect();
   const sidebar = document.getElementById("app-sidebar");
-  const sidebarRight = sidebar?.getBoundingClientRect().right ?? rect.right;
+  // In RTL the sidebar sits on the right edge, so the tooltip hangs off the
+  // sidebar's *left* side; position from the matching edge or it renders
+  // off-screen.
+  const isRtl = document.documentElement.dir === "rtl";
+  const sidebarRect = sidebar?.getBoundingClientRect();
+  const sidebarRight = sidebarRect?.right ?? rect.right;
+  const sidebarLeft = sidebarRect?.left ?? rect.left;
   const [isWarm, setIsWarm] = useState(false);
 
   useEffect(() => {
@@ -1282,7 +1318,9 @@ function SidebarTooltip({ anchor, label, warmRef }: SidebarTooltipProps) {
       )}
       style={{
         top: rect.top + rect.height / 2,
-        left: sidebarRight + 8,
+        ...(isRtl
+          ? { right: window.innerWidth - sidebarLeft + 8 }
+          : { left: sidebarRight + 8 }),
         transform: "translateY(-50%)",
         opacity: isWarm ? 1 : undefined,
         animation: isWarm ? "none" : "sidebar-tooltip-in 120ms ease-out",
