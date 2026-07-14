@@ -1222,6 +1222,10 @@ def load_gateway_config() -> GatewayConfig:
                     bridged["user_allowed_commands"] = platform_cfg["user_allowed_commands"]
                 if "group_policy" in platform_cfg:
                     bridged["group_policy"] = platform_cfg["group_policy"]
+                if plat == Platform.FEISHU:
+                    for key in ("group_rules", "admins", "default_group_policy"):
+                        if key in platform_cfg:
+                            bridged[key] = platform_cfg[key]
                 if "group_allow_from" in platform_cfg:
                     bridged["group_allow_from"] = platform_cfg["group_allow_from"]
                 if "group_allow_admin_from" in platform_cfg:
