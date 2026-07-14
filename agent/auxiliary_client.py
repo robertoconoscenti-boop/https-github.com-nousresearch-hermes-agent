@@ -409,6 +409,7 @@ def _compression_threshold_for_model(
     provider: Optional[str] = None,
     *,
     allow_codex_gpt55_autoraise: bool = True,
+    base_url: Optional[str] = None,
 ) -> Optional[float]:
     """Return a context-compression threshold override for specific models.
 
