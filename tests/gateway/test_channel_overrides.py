@@ -122,6 +122,26 @@ class TestGetChannelOverride:
         )
         assert result.model == "thread-model"
 
+    def test_telegram_topic_key_overrides_chat_default(self):
+        config = GatewayConfig(
+            platforms={
+                Platform.TELEGRAM: PlatformConfig(
+                    enabled=True,
+                    channel_overrides={
+                        "-100123": ChannelOverride(model="chat-model"),
+                        "-100123:188": ChannelOverride(model="topic-model"),
+                    },
+                ),
+            },
+        )
+        result = _get_channel_override(
+            config,
+            Platform.TELEGRAM,
+            "-100123",
+            thread_id="188",
+        )
+        assert result.model == "topic-model"
+
 
 class TestResolveModelForChannel:
     def test_uses_channel_override_when_present(self):
@@ -300,3 +320,113 @@ class TestResolveSessionAgentRuntimePriority:
              }):
             model, _runtime = runner._resolve_session_agent_runtime(source=source)
         assert model == "parent/model"
+
+    def test_telegram_topic_override_beats_chat_default(self):
+        runner = object.__new__(GatewayRunner)
+        runner._session_model_overrides = {}
+        runner.config = GatewayConfig(
+            platforms={
+                Platform.TELEGRAM: PlatformConfig(
+                    enabled=True,
+                    channel_overrides={
+                        "-100123": ChannelOverride(
+                            model="chat-model",
+                            provider="chat-provider",
+                        ),
+                        "-100123:188": ChannelOverride(
+                            model="topic-model",
+                            provider="topic-provider",
+                        ),
+                    },
+                ),
+            },
+        )
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-100123",
+            chat_type="forum",
+            thread_id="188",
+            user_id="u1",
+        )
+        with patch("gateway.run._resolve_gateway_model", return_value="global/model"), \
+             patch("gateway.run._resolve_runtime_agent_kwargs", return_value={
+                 "provider": "global-provider",
+                 "api_key": "global-key",
+             }), \
+             patch(
+                 "gateway.run._resolve_runtime_agent_kwargs_for_provider",
+                 return_value={
+                     "provider": "topic-provider",
+                     "api_key": "topic-key",
+                 },
+             ):
+            model, runtime = runner._resolve_session_agent_runtime(
+                source=source,
+                user_config={"model": {"default": "global/model"}},
+            )
+        assert model == "topic-model"
+        assert runtime["provider"] == "topic-provider"
+        assert runtime["api_key"] == "topic-key"
+
+
+class TestResolveSessionReasoningPriority:
+    """Reasoning priority: session /reasoning -> channel_overrides -> global."""
+
+    def test_channel_reasoning_effort_beats_global(self):
+        runner = object.__new__(GatewayRunner)
+        runner._session_reasoning_overrides = {}
+        runner.config = GatewayConfig(
+            platforms={
+                Platform.TELEGRAM: PlatformConfig(
+                    enabled=True,
+                    channel_overrides={
+                        "-100123:188": ChannelOverride(reasoning_effort="high"),
+                    },
+                ),
+            },
+        )
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-100123",
+            chat_type="forum",
+            thread_id="188",
+            user_id="u1",
+        )
+        with patch.object(
+            GatewayRunner,
+            "_load_reasoning_config",
+            staticmethod(lambda: {"enabled": True, "effort": "low"}),
+        ):
+            reasoning = runner._resolve_session_reasoning_config(source=source)
+        assert reasoning == {"enabled": True, "effort": "high"}
+
+    def test_session_reasoning_beats_channel_override(self):
+        runner = object.__new__(GatewayRunner)
+        runner.config = GatewayConfig(
+            platforms={
+                Platform.TELEGRAM: PlatformConfig(
+                    enabled=True,
+                    channel_overrides={
+                        "-100123:188": ChannelOverride(reasoning_effort="high"),
+                    },
+                ),
+            },
+        )
+        source = SessionSource(
+            platform=Platform.TELEGRAM,
+            chat_id="-100123",
+            chat_type="forum",
+            thread_id="188",
+            user_id="u1",
+        )
+        session_key = runner._session_key_for_source(source)
+        runner._session_reasoning_overrides = {
+            session_key: {"enabled": True, "effort": "minimal"},
+        }
+        with patch.object(
+            GatewayRunner,
+            "_load_reasoning_config",
+            staticmethod(lambda: {"enabled": True, "effort": "low"}),
+        ):
+            reasoning = runner._resolve_session_reasoning_config(source=source)
+        assert reasoning == {"enabled": True, "effort": "minimal"}
