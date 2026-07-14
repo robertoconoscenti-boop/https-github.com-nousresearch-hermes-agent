@@ -21,7 +21,9 @@ POSIX-only: Windows has its own grandchild lifecycle (no shared session,
 from __future__ import annotations
 
 import json
+import importlib.util
 import os
+import signal
 import subprocess
 import sys
 import textwrap
@@ -36,6 +38,17 @@ import pytest
 # so concurrent invocations of the suite don't clobber each other.
 _HANDOFF_DIR = Path(os.environ.get("TMPDIR", "/tmp")) / "hermes-isolation-probe"
 _HANDOFF_DIR.mkdir(exist_ok=True)
+
+
+def _runner_module():
+    repo_root = Path(__file__).resolve().parent.parent
+    runner = repo_root / "scripts" / "run_tests_parallel.py"
+    spec = importlib.util.spec_from_file_location("run_tests_parallel_under_test", runner)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def _handoff_path_for(nonce: str) -> Path:
@@ -223,6 +236,103 @@ def _run_runner(probe_dir: Path, *extra: str) -> subprocess.CompletedProcess:
         text=True,
         timeout=60,
     )
+
+
+def test_completed_full_suite_summary_counts_are_preserved() -> None:
+    runner = _runner_module()
+
+    summary = runner._parse_pytest_summary(
+        "9 failed, 8635 passed, 60 skipped, 260 warnings in 308.93s (0:05:08)"
+    )
+
+    assert summary["failed"] == 9
+    assert summary["passed"] == 8635
+    assert summary["skipped"] == 60
+
+
+def test_nonzero_exit_description_labels_signal_rc() -> None:
+    runner = _runner_module()
+
+    assert runner._describe_nonzero_exit(143) == "signal 15 (rc=143)"
+    assert runner._describe_nonzero_exit(124) == "timeout"
+
+
+def test_failure_buckets_keep_completed_summary_out_of_infrastructure() -> None:
+    runner = _runner_module()
+    file = Path("tests/gateway/test_full.py")
+    summary = {"failed": 9, "passed": 8635, "skipped": 60}
+
+    test_failures, completed_nonzero, infrastructure = runner._split_failure_records([
+        (file, 143, "summary output", summary)
+    ])
+
+    assert test_failures == [(file, 143, summary)]
+    assert completed_nonzero == []
+    assert infrastructure == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX signal lifecycle probe")
+def test_runner_sigterm_drains_children_and_prints_summary(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parent.parent
+    runner = repo_root / "scripts" / "run_tests_parallel.py"
+    probe_dir = tmp_path / "sigterm-probe"
+    probe_dir.mkdir()
+    started = tmp_path / "probe-started.txt"
+    probe = probe_dir / "test_sigterm_probe.py"
+    probe.write_text(textwrap.dedent(f"""
+        import os
+        import time
+        from pathlib import Path
+
+        STARTED = Path({str(started)!r})
+
+        def test_waits_for_runner_signal():
+            STARTED.write_text(str(os.getpid()))
+            time.sleep(600)
+    """).strip() + "\n")
+
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            str(runner),
+            "--paths",
+            str(probe_dir),
+            "-j",
+            "1",
+            "--file-timeout",
+            "300",
+        ],
+        cwd=repo_root,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+
+    try:
+        deadline = time.monotonic() + 10.0
+        while not started.exists():
+            if proc.poll() is not None:
+                output = proc.stdout.read() if proc.stdout is not None else ""
+                pytest.fail(
+                    f"runner exited before probe started ({proc.returncode}):\n{output}"
+                )
+            if time.monotonic() > deadline:
+                output = proc.stdout.read() if proc.stdout is not None else ""
+                pytest.fail(f"probe did not start before timeout:\n{output}")
+            time.sleep(0.05)
+
+        os.kill(proc.pid, signal.SIGTERM)
+        output, _ = proc.communicate(timeout=20)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+
+    assert proc.returncode == 143, output
+    assert "Runner interrupted (signal 15 (rc=143))" in output
+    assert "=== Summary:" in output
+    assert "Traceback" not in output
 
 
 def test_bare_q_flag_passes_through(tmp_path: Path) -> None:

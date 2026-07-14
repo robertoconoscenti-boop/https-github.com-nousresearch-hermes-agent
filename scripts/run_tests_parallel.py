@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -50,6 +51,20 @@ from concurrent.futures import ThreadPoolExecutor, Future
 from pathlib import Path
 from typing import Dict, List, Tuple
 
+FailureRecord = Tuple[Path, int, str, Dict[str, int]]
+_ActiveProc = Tuple["subprocess.Popen", int | None]
+
+
+class _RunnerTermination(BaseException):
+    """Raised from the main-thread signal handler after child cleanup starts."""
+
+    def __init__(self, signum: int):
+        self.signum = signum
+        super().__init__(f"runner interrupted by signal {signum}")
+
+
+_ACTIVE_PROCS: Dict[int, _ActiveProc] = {}
+_ACTIVE_PROCS_LOCK = threading.Lock()
 
 # Default test discovery roots.
 _DEFAULT_ROOTS = ["tests"]
@@ -219,6 +234,48 @@ def _kill_tree(proc: "subprocess.Popen", pgid: int | None = None) -> None:
         pass
 
 
+def _register_active_proc(proc: "subprocess.Popen", pgid: int | None) -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS[proc.pid] = (proc, pgid)
+
+
+def _unregister_active_proc(proc: "subprocess.Popen") -> None:
+    with _ACTIVE_PROCS_LOCK:
+        _ACTIVE_PROCS.pop(proc.pid, None)
+
+
+def _kill_active_processes() -> None:
+    with _ACTIVE_PROCS_LOCK:
+        active = list(_ACTIVE_PROCS.values())
+    for proc, pgid in active:
+        _kill_tree(proc, pgid=pgid)
+
+
+def _install_runner_signal_handlers() -> dict[int, object]:
+    """Convert supervisor SIGTERM/SIGINT into cleanup + final reporting."""
+    previous: dict[int, object] = {}
+
+    def _handle(signum: int, _frame: object) -> None:
+        _kill_active_processes()
+        raise _RunnerTermination(signum)
+
+    for signum in (signal.SIGTERM, signal.SIGINT):
+        try:
+            previous[signum] = signal.getsignal(signum)
+            signal.signal(signum, _handle)
+        except (AttributeError, ValueError, OSError):
+            pass
+    return previous
+
+
+def _restore_runner_signal_handlers(previous: dict[int, object]) -> None:
+    for signum, handler in previous.items():
+        try:
+            signal.signal(signum, handler)
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
 def _run_one_file(
     file: Path,
     pytest_args: List[str],
@@ -278,32 +335,36 @@ def _run_one_file(
             pgid = os.getpgid(proc.pid)
         except (ProcessLookupError, PermissionError):
             pgid = None
+    _register_active_proc(proc, pgid)
 
     try:
-        output, _ = proc.communicate(timeout=file_timeout)
-        rc = proc.returncode
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc, pgid=pgid)
         try:
-            output, _ = proc.communicate(timeout=10)
+            output, _ = proc.communicate(timeout=file_timeout)
+            rc = proc.returncode
         except subprocess.TimeoutExpired:
-            output = "(file timeout exceeded; output unavailable)"
-        rc = 124  # de facto convention for "killed by timeout".
-        output = (
-            f"({file_timeout:.0f}s exceeded; "
-            f"process tree SIGKILL'd)\n{output}"
-        )
-    except BaseException:
-        # KeyboardInterrupt / runner crash — make sure no zombie
-        # grandchildren outlive us.
-        _kill_tree(proc, pgid=pgid)
-        raise
-    else:
-        # Happy path: pytest exited on its own. Kill the group anyway in
-        # case it left grandchildren behind; already-dead is a no-op.
-        _kill_tree(proc, pgid=pgid)
+            _kill_tree(proc, pgid=pgid)
+            try:
+                output, _ = proc.communicate(timeout=10)
+            except subprocess.TimeoutExpired:
+                output = "(file timeout exceeded; output unavailable)"
+            rc = 124  # de facto convention for "killed by timeout".
+            output = (
+                f"({file_timeout:.0f}s exceeded; "
+                f"process tree SIGKILL'd)\n{output}"
+            )
+        except BaseException:
+            # KeyboardInterrupt / runner crash — make sure no zombie
+            # grandchildren outlive us.
+            _kill_tree(proc, pgid=pgid)
+            raise
+        else:
+            # Happy path: pytest exited on its own. Kill the group anyway in
+            # case it left grandchildren behind; already-dead is a no-op.
+            _kill_tree(proc, pgid=pgid)
 
-        output +=  "\n"
+            output +=  "\n"
+    finally:
+        _unregister_active_proc(proc)
 
     if rc == 5:
         # No tests collected — every test in the file was filtered out.
@@ -361,6 +422,41 @@ def _format_file(file: Path, repo_root: Path) -> str:
         return str(file.resolve().relative_to(repo_root.resolve()))
     except ValueError:
         return str(file)
+
+
+def _describe_nonzero_exit(rc: int) -> str:
+    if rc == 124:
+        return "timeout"
+    if rc < 0:
+        return f"signal {-rc}"
+    if rc >= 128:
+        return f"signal {rc - 128} (rc={rc})"
+    return f"rc={rc}"
+
+
+def _split_failure_records(
+    failures: List[FailureRecord],
+) -> Tuple[
+    List[Tuple[Path, int, Dict[str, int]]],
+    List[Tuple[Path, int, Dict[str, int]]],
+    List[Tuple[Path, int]],
+]:
+    test_fail_files = [
+        (f, rc, s)
+        for f, rc, _o, s in failures
+        if s.get("failed", 0) > 0 or s.get("errors", 0) > 0
+    ]
+    completed_summary_nonzero = [
+        (f, rc, s)
+        for f, rc, _o, s in failures
+        if s and s.get("failed", 0) == 0 and s.get("errors", 0) == 0
+    ]
+    infrastructure_failures = [
+        (f, rc)
+        for f, rc, _o, s in failures
+        if not s
+    ]
+    return test_fail_files, completed_summary_nonzero, infrastructure_failures
 
 
 def _print_progress(
@@ -817,7 +913,7 @@ def main() -> int:
 
     # Capture and print on completion (out-of-order is fine — keeps the
     # terminal clean rather than interleaving N parallel pytest outputs).
-    failures: List[Tuple[Path, str, Dict[str, int]]] = []
+    failures: List[FailureRecord] = []
     file_times: List[Tuple[Path, float]] = []  # (file, subprocess_wall) for distribution
     started = time.monotonic()
     files_done = 0
@@ -838,7 +934,7 @@ def main() -> int:
                 files_done += 1
                 tests_done += n_tests
                 fail_count += 1
-                failures.append((file, f"runner crashed: {exc!r}", {}))
+                failures.append((file, 1, f"runner crashed: {exc!r}", {}))
                 _print_progress(
                     tests_done, approx_total_tests, file, 1,
                     time.monotonic() - started_at,
@@ -858,7 +954,7 @@ def main() -> int:
                 pass_count += 1
             else:
                 fail_count += 1
-                failures.append((fpath, output, summary))
+                failures.append((fpath, rc, output, summary))
             _print_progress(
                 tests_done, approx_total_tests, fpath, rc,
                 time.monotonic() - started_at,
@@ -870,8 +966,11 @@ def main() -> int:
             if rc != 0:
                 _print_inline_failure(fpath, output, repo_root, pytest_passthrough)
 
-    with ThreadPoolExecutor(max_workers=args.jobs) as pool:
-        futures: List[Future] = []
+    interrupted_signal: int | None = None
+    previous_signal_handlers = _install_runner_signal_handlers()
+    futures: List[Future] = []
+    pool = ThreadPoolExecutor(max_workers=args.jobs)
+    try:
         for file in files:
             t0 = time.monotonic()
             fut = pool.submit(
@@ -884,11 +983,25 @@ def main() -> int:
         # control flow obvious.
         for fut in futures:
             fut.result() if fut.exception() is None else None
+    except _RunnerTermination as exc:
+        interrupted_signal = exc.signum
+        for fut in futures:
+            fut.cancel()
+        _kill_active_processes()
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+        _restore_runner_signal_handlers(previous_signal_handlers)
 
     elapsed = time.monotonic() - started
     print()
     pct = min(100, (tests_done / approx_total_tests * 100)) if approx_total_tests else 0
     print(f"=== Summary: {len(files)} files, {tests_passed} tests passed, {tests_failed} failed ({pct:.0f}% complete) in {elapsed:.1f}s ({args.jobs} workers) ===")
+    if interrupted_signal is not None:
+        print(
+            "=== Runner interrupted "
+            f"({_describe_nonzero_exit(128 + interrupted_signal)}); "
+            f"drained {files_done}/{len(files)} files before exit ==="
+        )
 
     # Save durations for future --slice runs. Each slice writes its own
     # partial test_durations.json; a CI merge step joins them later.
@@ -927,32 +1040,49 @@ def main() -> int:
     if failures:
         print()
         print("=== Failure output ===")
-        for file, output, _summary in failures:
+        for file, _rc, output, _summary in failures:
             print()
             print(f"--- {_format_file(file, repo_root)} ---")
             print(output.rstrip())
         print()
         # Split: files with actual test failures vs non-zero exit for other reasons
-        test_fail_files = [(f, s) for f, _o, s in failures if s.get("failed", 0) > 0]
-        all_passed_but_nonzero = [(f, s) for f, _o, s in failures
-                                  if s.get("failed", 0) == 0 and s.get("passed", 0) > 0]
-        no_tests_ran = [(f, s) for f, _o, s in failures
-                        if s.get("failed", 0) == 0 and s.get("passed", 0) == 0]
+        test_fail_files, completed_summary_nonzero, infrastructure_failures = _split_failure_records(failures)
         if test_fail_files:
-            total_tf = sum(s.get("failed", 0) for _, s in test_fail_files)
+            total_tf = sum(s.get("failed", 0) for _, _rc, s in test_fail_files)
+            total_errors = sum(s.get("errors", 0) for _, _rc, s in test_fail_files)
             print(f"=== {len(test_fail_files)} file{'s' if len(test_fail_files) != 1 else ''} with test failures ({total_tf} test{'s' if total_tf != 1 else ''} failed) ===")
-            for file, s in test_fail_files:
+            for file, rc, s in test_fail_files:
                 nf = s.get("failed", 0)
-                print(f"  {_format_file(file, repo_root)}  ({nf} test{'s' if nf != 1 else ''} failed)")
-        if all_passed_but_nonzero:
-            print(f"=== {len(all_passed_but_nonzero)} file{'s' if len(all_passed_but_nonzero) != 1 else ''} where all tests passed but pytest exited non-zero (warnings-as-errors, hook failures, etc.) ===")
-            for file, s in all_passed_but_nonzero:
-                print(f"  {_format_file(file, repo_root)}  ({s.get('passed', 0)} passed)")
-        if no_tests_ran:
-            print(f"=== {len(no_tests_ran)} file{'s' if len(no_tests_ran) != 1 else ''} where no tests ran (collection/import error, timeout before collection, etc.) ===")
-            for file, s in no_tests_ran:
-                print(f"  {_format_file(file, repo_root)}")
+                ne = s.get("errors", 0)
+                suffix = []
+                if nf:
+                    suffix.append(f"{nf} failed")
+                if ne:
+                    suffix.append(f"{ne} error{'s' if ne != 1 else ''}")
+                suffix.append(_describe_nonzero_exit(rc))
+                print(f"  {_format_file(file, repo_root)}  ({', '.join(suffix)})")
+            if total_errors:
+                print(f"  Total collection/runtime errors: {total_errors}")
+        if completed_summary_nonzero:
+            print(f"=== {len(completed_summary_nonzero)} file{'s' if len(completed_summary_nonzero) != 1 else ''} with completed pytest summaries but non-zero process exit ===")
+            for file, rc, s in completed_summary_nonzero:
+                passed = s.get("passed", 0)
+                skipped = s.get("skipped", 0)
+                counts = [f"{passed} passed"] if passed else []
+                if skipped:
+                    counts.append(f"{skipped} skipped")
+                counts.append(_describe_nonzero_exit(rc))
+                print(f"  {_format_file(file, repo_root)}  ({', '.join(counts)})")
+        if infrastructure_failures:
+            print(f"=== {len(infrastructure_failures)} file{'s' if len(infrastructure_failures) != 1 else ''} with no completed pytest summary (collection/import error, timeout, interruption, or runner infrastructure failure) ===")
+            for file, rc in infrastructure_failures:
+                print(f"  {_format_file(file, repo_root)}  ({_describe_nonzero_exit(rc)})")
+        if interrupted_signal is not None:
+            return 128 + interrupted_signal
         return 1
+
+    if interrupted_signal is not None:
+        return 128 + interrupted_signal
 
     return 0
 
