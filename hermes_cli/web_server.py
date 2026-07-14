@@ -9979,7 +9979,12 @@ async def get_session_messages(
         sid = db.resolve_resume_session_id(sid)
         # Clamp limit to prevent abuse (max 500 per page)
         _limit = min(limit, 500) if limit is not None else None
-        messages = db.get_messages(sid, limit=_limit, offset=offset)
+        # Include compression-ancestor messages so the REST transcript matches
+        # the gateway's session.resume (which uses include_ancestors=True).
+        # Without this, the desktop's REST prefetch only shows the child
+        # continuation's messages after a compression rotation, hiding the
+        # pre-compaction transcript (#51058).
+        messages = db.get_messages(sid, include_ancestors=True, limit=_limit, offset=offset)
         return {
             "session_id": sid,
             "messages": messages,
