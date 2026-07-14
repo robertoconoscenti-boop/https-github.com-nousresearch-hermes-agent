@@ -8232,8 +8232,8 @@ def mount_spa(application: FastAPI):
         @application.get("/{full_path:path}")
         async def no_frontend(full_path: str):
             return JSONResponse(
-                {"error": "Frontend assets not found. "
-                 "If installed via pip, try: pip install hermes-agent[web] "
+                {"error": "Frontend assets not found. If this is a source installation, "
+                 "ensure frontend files were built before packaging, or re-install the package. "
                  "For development: cd web && npm run build"},
                 status_code=404,
             )
