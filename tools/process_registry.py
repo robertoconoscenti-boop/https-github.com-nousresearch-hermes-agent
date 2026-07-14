@@ -692,6 +692,8 @@ class ProcessRegistry:
         cwd: str = None,
         task_id: str = "",
         session_key: str = "",
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
         env_vars: dict = None,
         use_pty: bool = False,
     ) -> ProcessSession:
@@ -705,11 +707,18 @@ class ProcessRegistry:
                      CLI tools (Codex, Claude Code, Python REPL). Falls back to
                      subprocess.Popen if ptyprocess is not installed.
         """
+        session_key = str(session_key or "").strip()
+        if not session_key:
+            raise ValueError(
+                "Background process requires a non-empty origin session ID"
+            )
         session = ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}",
             command=command,
             task_id=task_id,
             session_key=session_key,
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns or []),
             cwd=_resolve_safe_cwd(cwd or os.getcwd()),
             started_at=time.time(),
         )
@@ -743,18 +752,27 @@ class ProcessRegistry:
                     name=f"proc-pty-reader-{session.id}",
                 )
                 session._reader_thread = reader
-                reader.start()
 
                 with self._lock:
                     self._prune_if_needed()
                     self._running[session.id] = session
 
+                reader.start()
                 self._write_checkpoint()
                 return session
 
             except ImportError:
                 logger.warning("ptyprocess not installed, falling back to pipe mode")
             except Exception as e:
+                with self._lock:
+                    self._running.pop(session.id, None)
+                try:
+                    if session._pty is not None:
+                        session._pty.terminate(force=True)
+                except Exception:
+                    pass
+                session._pty = None
+                session.pid = None
                 logger.warning("PTY spawn failed (%s), falling back to pipe mode", e)
 
         # Standard Popen path (non-PTY or PTY fallback)
@@ -795,17 +813,19 @@ class ProcessRegistry:
                 name=f"proc-reader-{session.id}",
             )
             session._reader_thread = reader
-            reader.start()
 
             with self._lock:
                 self._prune_if_needed()
                 self._running[session.id] = session
 
+            reader.start()
             self._write_checkpoint()
         except Exception:
             # Post-Popen setup failed — kill the orphaned subprocess (and any
             # descendants spawned via setsid) before re-raising so they do not
             # leak as untracked background processes.
+            with self._lock:
+                self._running.pop(session.id, None)
             try:
                 if not _IS_WINDOWS:
                     try:
@@ -832,6 +852,8 @@ class ProcessRegistry:
         cwd: str = None,
         task_id: str = "",
         session_key: str = "",
+        notify_on_complete: bool = False,
+        watch_patterns: Optional[List[str]] = None,
         timeout: int = 10,
     ) -> ProcessSession:
         """
@@ -845,11 +867,18 @@ class ProcessRegistry:
         This is less capable than local spawn (no live stdout pipe, no stdin),
         but it ensures the command runs in the correct sandbox context.
         """
+        session_key = str(session_key or "").strip()
+        if not session_key:
+            raise ValueError(
+                "Background process requires a non-empty origin session ID"
+            )
         session = ProcessSession(
             id=f"proc_{uuid.uuid4().hex[:12]}",
             command=command,
             task_id=task_id,
             session_key=session_key,
+            notify_on_complete=bool(notify_on_complete),
+            watch_patterns=list(watch_patterns or []),
             cwd=cwd,
             started_at=time.time(),
             env_ref=env,
@@ -904,8 +933,14 @@ class ProcessRegistry:
             session.termination_source = "failed_start"
             session.output_buffer = f"Failed to start: {e}"
 
+        with self._lock:
+            self._prune_if_needed()
+            if not session.exited:
+                self._running[session.id] = session
+
         if not session.exited:
-            # Start a poller thread that periodically reads the log file
+            # Register the fully-owned, fully-armed session before the poller
+            # can observe process exit. This mirrors spawn_local's ordering.
             reader = threading.Thread(
                 target=self._env_poller_loop,
                 args=(session, env, log_path, pid_path, exit_path),
@@ -913,15 +948,13 @@ class ProcessRegistry:
                 name=f"proc-poller-{session.id}",
             )
             session._reader_thread = reader
-            reader.start()
-
-        with self._lock:
-            self._prune_if_needed()
-            if not session.exited:
-                self._running[session.id] = session
-
-        if not session.exited:
-            self._write_checkpoint()
+            try:
+                reader.start()
+                self._write_checkpoint()
+            except Exception:
+                with self._lock:
+                    self._running.pop(session.id, None)
+                raise
 
         return session
 
@@ -1168,21 +1201,22 @@ class ProcessRegistry:
         Skips completion events the agent already consumed via wait/log or
         observed inline via poll() (see ``_drain_should_skip``).
 
-        Async-delegation events carry a conversation payload, so draining one
-        into the wrong session is a cross-chat leak (#58684, #55578). Two
-        filter modes, strongest wins:
+        Every notification event becomes a synthetic conversation turn, so
+        draining even an ordinary process completion into the wrong session is
+        a cross-chat context leak. Two filter modes, strongest wins:
 
         - ``owns_event(evt) -> bool``: positive-proof ownership callback.
-          When provided, an async-delegation event is consumed ONLY if the
-          callback returns True; everything else is re-queued for its owner.
+          When provided, an event is consumed ONLY if the callback returns
+          True; everything else is re-queued for its owner.
           The TUI passes its compression-chain-aware ownership check here so
           a post-compression session still claims its own pre-compression
           dispatches.
         - ``session_key``: plain key equality (CLI and other single-session
-          callers). Non-matching async-delegation events are re-queued.
+          callers). Non-matching events are re-queued.
 
-        With neither set, all events are consumed (legacy single-session
-        behavior, backward compatible).
+        With neither set, fail closed and re-queue every event. An unowned
+        consumer must never adopt a synthetic turn from this process-global
+        queue.
         """
         results: "list[tuple[dict, str]]" = []
         requeue: "list[dict]" = []
@@ -1194,23 +1228,27 @@ class ProcessRegistry:
             _evt_sid = evt.get("session_id", "")
             if evt.get("type") == "completion" and self._drain_should_skip(_evt_sid):
                 continue
-            # Filter async-delegation events so they are not delivered to the
-            # wrong session/thread (#58684). Positive-proof callback beats
-            # bare key equality when the caller can provide one.
-            if evt.get("type") == "async_delegation":
-                if owns_event is not None:
-                    try:
-                        owned = bool(owns_event(evt))
-                    except Exception:
-                        owned = False  # fail closed — never leak on a broken check
-                    if not owned:
-                        requeue.append(evt)
-                        continue
-                elif session_key:
-                    evt_session_key = evt.get("session_key", "") or ""
-                    if evt_session_key != session_key:
-                        requeue.append(evt)
-                        continue
+            # Filter ALL notification events, not only async delegations.
+            # Process completions and watch matches are also injected as
+            # synthetic user turns; letting whichever chat drains this global
+            # queue first consume them can replace that chat's active task with
+            # another project's background work. Positive-proof ownership beats
+            # bare key equality when the caller can provide it.
+            if owns_event is not None:
+                try:
+                    owned = bool(owns_event(evt))
+                except Exception:
+                    owned = False
+                if not owned:
+                    requeue.append(evt)
+                    continue
+            elif session_key:
+                if evt.get("session_key") != session_key:
+                    requeue.append(evt)
+                    continue
+            else:
+                requeue.append(evt)
+                continue
             text = format_process_notification(evt)
             if text:
                 results.append((evt, text))
@@ -1917,6 +1955,15 @@ class ProcessRegistry:
                 )
                 continue
 
+            session_key = str(entry.get("session_key", "") or "").strip()
+            if not session_key:
+                logger.warning(
+                    "Quarantining recovered background process %s: missing "
+                    "origin session ID",
+                    entry.get("session_id", "?"),
+                )
+                continue
+
             # The PID must be alive AND still the same process we spawned. A
             # bare liveness check is unsafe: across a restart (especially a
             # reboot or long uptime) the kernel may have recycled this number
@@ -1938,7 +1985,7 @@ class ProcessRegistry:
                 id=entry["session_id"],
                 command=entry.get("command", "unknown"),
                 task_id=entry.get("task_id", ""),
-                session_key=entry.get("session_key", ""),
+                session_key=session_key,
                 pid=pid,
                 host_start_time=recorded_start,
                 pid_scope=pid_scope,

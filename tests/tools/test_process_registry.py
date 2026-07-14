@@ -65,6 +65,36 @@ def _wait_until(predicate, timeout: float = 5.0, interval: float = 0.05) -> bool
     return False
 
 
+def test_quick_background_process_is_registered_and_armed_before_exit(
+    registry, tmp_path
+):
+    """A zero-duration child must still publish one owned completion event."""
+    with patch.object(registry, "_write_checkpoint"):
+        session = registry.spawn_local(
+            f'{sys.executable} -c "print(\'done\')"',
+            cwd=str(tmp_path),
+            session_key="origin-session",
+            notify_on_complete=True,
+        )
+
+        assert _wait_until(lambda: session.exited)
+        assert session.id not in registry._running
+        assert session.id in registry._finished
+
+        event = registry.completion_queue.get(timeout=2)
+        assert event["type"] == "completion"
+        assert event["session_id"] == session.id
+        assert event["session_key"] == "origin-session"
+
+
+def test_registry_rejects_ownerless_local_and_remote_spawns(registry):
+    with pytest.raises(ValueError, match="origin session"):
+        registry.spawn_local("echo nope", cwd="/tmp")
+
+    with pytest.raises(ValueError, match="origin session"):
+        registry.spawn_via_env(MagicMock(), "echo nope")
+
+
 def test_write_stdin_uses_str_for_windows_pty(monkeypatch, registry):
     """pywinpty expects str input; bytes raises a PyString conversion error."""
     written = []
@@ -481,6 +511,7 @@ class TestStdinHelpers:
         session = registry.spawn_local(
             'python3 -c "import sys; print(sys.stdin.read().strip())"',
             cwd=str(tmp_path),
+            session_key="test-origin-session",
             use_pty=True,
         )
 
@@ -685,6 +716,7 @@ class TestSpawnEnvSanitization:
             registry.spawn_local(
                 "echo hello",
                 cwd="/tmp",
+                session_key="test-origin-session",
                 env_vars={
                     "MY_CUSTOM_VAR": "keep-me",
                     "TELEGRAM_BOT_TOKEN": "drop-me",
@@ -716,7 +748,7 @@ class TestSpawnEnvSanitization:
 
         with patch("tools.process_registry.threading.Thread", return_value=fake_thread), \
             patch.object(registry, "_write_checkpoint"):
-            session = registry.spawn_via_env(env, "echo hello")
+            session = registry.spawn_via_env(env, "echo hello", session_key="test-origin-session")
 
         bg_command = env.commands[0][0]
         assert session.pid == 4321
@@ -741,7 +773,7 @@ class TestSpawnEnvSanitization:
 
         with patch("tools.process_registry.threading.Thread", return_value=fake_thread), \
             patch.object(registry, "_write_checkpoint"):
-            session = registry.spawn_via_env(env, "echo hello")
+            session = registry.spawn_via_env(env, "echo hello", session_key="test-origin-session")
 
         assert session.exited is True
         assert session.exit_code == 2
@@ -768,7 +800,7 @@ class TestSpawnEnvSanitization:
 
         with patch("tools.process_registry.threading.Thread", return_value=fake_thread), \
             patch.object(registry, "_write_checkpoint"):
-            registry.spawn_via_env(env, "echo hello")
+            registry.spawn_via_env(env, "echo hello", session_key="test-origin-session")
 
         args, kwargs = env.commands[0]
         assert kwargs.get("rewrite_compound_background") is False
@@ -847,7 +879,7 @@ class TestPopenLeakOnSetupFailure:
              patch("os.getpgid", side_effect=ProcessLookupError), \
              patch.object(registry, "_write_checkpoint"):
             with pytest.raises(RuntimeError, match="Thread creation failed"):
-                registry.spawn_local("echo hello", cwd="/tmp")
+                registry.spawn_local("echo hello", cwd="/tmp", session_key="test-origin-session")
 
         assert killed, "proc.kill() must be called when post-Popen setup raises"
 
@@ -879,7 +911,7 @@ class TestPopenLeakOnSetupFailure:
              patch("os.getpgid", side_effect=ProcessLookupError), \
              patch.object(registry, "_write_checkpoint", side_effect=OSError("disk full")):
             with pytest.raises(OSError, match="disk full"):
-                registry.spawn_local("echo hello", cwd="/tmp")
+                registry.spawn_local("echo hello", cwd="/tmp", session_key="test-origin-session")
 
         assert killed, "proc.kill() must be called when _write_checkpoint raises"
 
@@ -905,7 +937,7 @@ class TestPopenLeakOnSetupFailure:
              patch("subprocess.Popen", return_value=proc), \
              patch("threading.Thread", return_value=fake_thread), \
              patch.object(registry, "_write_checkpoint"):
-            session = registry.spawn_local("echo hello", cwd="/tmp")
+            session = registry.spawn_local("echo hello", cwd="/tmp", session_key="test-origin-session")
 
         assert not killed, "proc.kill() must NOT be called on successful spawn"
         assert session.pid == 7777
@@ -919,16 +951,37 @@ class TestCheckpoint:
     def test_write_checkpoint(self, registry, tmp_path):
         with patch("tools.process_registry.CHECKPOINT_PATH", tmp_path / "procs.json"):
             s = _make_session()
+            s.session_key = "origin-session"
+            s.notify_on_complete = True
+            s.watch_patterns = ["READY"]
             registry._running[s.id] = s
             registry._write_checkpoint()
 
             data = json.loads((tmp_path / "procs.json").read_text())
             assert len(data) == 1
             assert data[0]["session_id"] == s.id
+            assert data[0]["session_key"] == "origin-session"
+            assert data[0]["notify_on_complete"] is True
+            assert data[0]["watch_patterns"] == ["READY"]
 
     def test_recover_no_file(self, registry, tmp_path):
         with patch("tools.process_registry.CHECKPOINT_PATH", tmp_path / "missing.json"):
             assert registry.recover_from_checkpoint() == 0
+
+    def test_recovery_quarantines_ownerless_live_process(self, registry, tmp_path):
+        checkpoint = tmp_path / "procs.json"
+        checkpoint.write_text(json.dumps([{
+            "session_id": "proc_ownerless",
+            "command": "legacy command",
+            "pid": os.getpid(),
+            "task_id": "legacy-task",
+            "session_key": "",
+        }]))
+
+        with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
+            assert registry.recover_from_checkpoint() == 0
+            assert registry.get("proc_ownerless") is None
+            assert json.loads(checkpoint.read_text()) == []
 
     def test_recover_dead_pid(self, registry, tmp_path):
         checkpoint = tmp_path / "procs.json"
@@ -998,6 +1051,7 @@ class TestCheckpoint:
             "command": "sleep 999",
             "pid": os.getpid(),
             "task_id": "t1",
+            "session_key": "test-origin-session",
             "watcher_interval": 0,
         }]))
         with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
@@ -1013,12 +1067,18 @@ class TestCheckpoint:
             "pid": os.getpid(),
             "task_id": "t1",
             "session_key": "sk1",
+            "notify_on_complete": True,
+            "watch_patterns": ["READY"],
         }]))
 
         with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
             recovered = registry.recover_from_checkpoint()
             assert recovered == 1
-            assert registry.get("proc_live") is not None
+            recovered_session = registry.get("proc_live")
+            assert recovered_session is not None
+            assert recovered_session.session_key == "sk1"
+            assert recovered_session.notify_on_complete is True
+            assert recovered_session.watch_patterns == ["READY"]
 
             data = json.loads(checkpoint.read_text())
             assert len(data) == 1
@@ -1285,6 +1345,7 @@ def test_drain_notifications_returns_pending_events():
     process_registry.completion_queue.put({
         "type": "completion",
         "session_id": "proc_drain1",
+        "session_key": "owner-session",
         "command": "echo hi",
         "exit_code": 0,
         "output": "hi",
@@ -1292,6 +1353,7 @@ def test_drain_notifications_returns_pending_events():
     process_registry.completion_queue.put({
         "type": "watch_match",
         "session_id": "proc_drain2",
+        "session_key": "owner-session",
         "command": "tail -f x",
         "pattern": "ERR",
         "output": "ERR found",
@@ -1299,7 +1361,7 @@ def test_drain_notifications_returns_pending_events():
     })
 
     try:
-        results = process_registry.drain_notifications()
+        results = process_registry.drain_notifications(session_key="owner-session")
         assert len(results) == 2
         assert results[0][0]["session_id"] == "proc_drain1"
         assert "proc_drain1 completed normally" in results[0][1]
@@ -1404,12 +1466,82 @@ def test_drain_notifications_filters_async_delegation_by_session_key():
             process_registry.completion_queue.get_nowait()
 
 
-def test_drain_notifications_no_filter_passes_all_async_delegation():
-    """Without a session_key filter, all async-delegation events are consumed.
+def test_drain_notifications_filters_process_completions_by_session_key():
+    """A terminal completion must only become a turn in its owning session.
 
-    This ensures backward compatibility — the default (session_key="") permits
-    all events, matching pre-fix behavior.
+    Regression for the cross-project context switch where a frontend chat
+    drained a model-router review process completion from the process-global
+    queue. The old filter only covered async_delegation events.
     """
+    from tools.process_registry import process_registry
+
+    while not process_registry.completion_queue.empty():
+        process_registry.completion_queue.get_nowait()
+
+    try:
+        process_registry.completion_queue.put({
+            "type": "completion",
+            "session_id": "proc_session_a",
+            "session_key": "desktop-session-a",
+            "command": "review project A",
+            "exit_code": 0,
+            "output": "A done",
+        })
+        process_registry.completion_queue.put({
+            "type": "completion",
+            "session_id": "proc_session_b",
+            "session_key": "desktop-session-b",
+            "command": "build project B",
+            "exit_code": 0,
+            "output": "B done",
+        })
+
+        results_a = process_registry.drain_notifications(
+            session_key="desktop-session-a"
+        )
+        assert [r[0]["session_id"] for r in results_a] == ["proc_session_a"]
+        assert "A done" in results_a[0][1]
+
+        results_b = process_registry.drain_notifications(
+            session_key="desktop-session-b"
+        )
+        assert [r[0]["session_id"] for r in results_b] == ["proc_session_b"]
+        assert "B done" in results_b[0][1]
+        assert process_registry.completion_queue.empty()
+    finally:
+        while not process_registry.completion_queue.empty():
+            process_registry.completion_queue.get_nowait()
+
+
+def test_drain_notifications_ownership_callback_filters_process_completion():
+    """The desktop's chain-aware callback must gate terminal completions too."""
+    from tools.process_registry import process_registry
+
+    while not process_registry.completion_queue.empty():
+        process_registry.completion_queue.get_nowait()
+
+    try:
+        process_registry.completion_queue.put({
+            "type": "completion",
+            "session_id": "proc_foreign",
+            "session_key": "foreign-key",
+            "command": "foreign review",
+            "exit_code": 1,
+            "output": "failed",
+        })
+        results = process_registry.drain_notifications(
+            session_key="current-key",
+            owns_event=lambda e: e.get("session_key") == "current-key",
+        )
+        assert results == []
+        assert process_registry.completion_queue.get_nowait()["session_id"] == "proc_foreign"
+    finally:
+        while not process_registry.completion_queue.empty():
+            process_registry.completion_queue.get_nowait()
+
+
+def test_drain_notifications_without_owner_fails_closed():
+    """An unowned drain must never adopt events from the global queue."""
     from tools.process_registry import process_registry
 
     while not process_registry.completion_queue.empty():
@@ -1437,13 +1569,9 @@ def test_drain_notifications_no_filter_passes_all_async_delegation():
             "duration_seconds": 0.3,
         })
 
-        # No filter — both should be consumed
         results = process_registry.drain_notifications()
-        assert len(results) == 2, (
-            f"Expected 2 events without filter, got {len(results)}"
-        )
-        ids = {r[0]["delegation_id"] for r in results}
-        assert ids == {"deleg_1", "deleg_2"}
+        assert results == []
+        assert process_registry.completion_queue.qsize() == 2
     finally:
         while not process_registry.completion_queue.empty():
             process_registry.completion_queue.get_nowait()
@@ -1762,6 +1890,7 @@ class TestPidReuseGuard:
             "pid_scope": "host",
             "host_start_time": real_start,
             "task_id": "t1",
+            "session_key": "test-origin-session",
         }]))
         with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
             assert registry.recover_from_checkpoint() == 1
@@ -1775,6 +1904,7 @@ class TestPidReuseGuard:
             "pid": os.getpid(),
             "pid_scope": "host",
             "task_id": "t1",
+            "session_key": "test-origin-session",
         }]))
         with patch("tools.process_registry.CHECKPOINT_PATH", checkpoint):
             assert registry.recover_from_checkpoint() == 1
