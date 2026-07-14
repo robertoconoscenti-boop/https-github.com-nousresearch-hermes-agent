@@ -3275,16 +3275,16 @@ def _synthesize_ended_run(
 # ---------------------------------------------------------------------------
 
 def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Return True when ``task_id`` is sticky-blocked by an explicit
-    worker/operator ``kanban_block`` call (#28712).
+    """Return True when ``task_id`` has an explicit, human-action block.
 
     A ``blocked`` status can come from two very different sources:
 
-    * **Worker- or operator-initiated** — a worker called
+    * **Explicit human-action block** — a worker called
       ``kanban_block(reason="review-required: ...")`` (or somebody ran
-      ``hermes kanban block <id>``).  This is a deliberate handoff that
-      should stay blocked until an operator unblocks it.  The block tool
-      emits a ``"blocked"`` event row in ``task_events``.
+      ``hermes kanban block <id>``), or the dispatcher detected a hard
+      billing wall that cannot clear without adding credits.  These should
+      stay blocked until an operator unblocks them.  Both paths emit a
+      ``"blocked"`` event row in ``task_events``.
 
     * **Circuit-breaker** — ``_record_task_failure`` tripped after
       repeated crashes / spawn failures / timeouts.  This emits
@@ -3324,9 +3324,9 @@ def recompute_ready(
     blocked purely by a parent dependency unblocks itself when the
     parent completes), *except* in two cases:
 
-    1. The most recent block event was a worker-initiated
-       ``kanban_block`` — those stay blocked until an explicit
-       ``kanban_unblock`` (#28712).
+    1. The most recent block event was an explicit human-action block
+       (worker/operator ``kanban_block`` or a hard billing wall) — those stay
+       blocked until an explicit ``kanban_unblock`` (#28712, #41805).
 
     2. The task's ``consecutive_failures`` has reached the effective
        failure limit.  This prevents infinite retry loops when a task
@@ -5994,7 +5994,7 @@ class DispatchResult:
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
-    """Task ids auto-blocked by the spawn-failure circuit breaker."""
+    """Task ids auto-blocked by failure handling or a hard billing wall."""
     timed_out: list[str] = field(default_factory=list)
     """Task ids whose workers exceeded ``max_runtime_seconds``."""
     stale: list[str] = field(default_factory=list)
@@ -6626,9 +6626,9 @@ def _error_fingerprint(error_text: str) -> str:
 def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     """Reclaim ``running`` tasks whose worker PID is no longer alive.
 
-    Appends a ``crashed`` event and drops the task back to ``ready``.
-    Different from ``release_stale_claims``: this checks liveness
-    immediately rather than waiting for the claim TTL.
+    Appends a ``crashed`` event and normally drops the task back to ``ready``.
+    Different from ``release_stale_claims``: this checks liveness immediately
+    rather than waiting for the claim TTL.
 
     Only considers tasks claimed by *this host* — PIDs from other hosts
     are meaningless here. The host-local check is enough because
@@ -6650,17 +6650,23 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     ``check_respawn_guard`` defers their respawn until the window clears.
     The ids are returned via the ``_last_rate_limited`` function attribute
     (the public return stays the crashed-only ``list[str]``).
+
+    A hard billing sentinel (``KANBAN_BILLING_BLOCKER_EXIT_CODE``) instead
+    creates an explicit sticky block immediately. This account-level stop
+    bypasses ``max_retries`` and remains blocked across readiness recomputation
+    until an operator restores credits and unblocks the task.
     """
     crashed: list[str] = []
     rate_limited: list[str] = []
+    auto_blocked: list[str] = []
     # Per-crash details collected inside the main txn, used after it
-    # closes to run ``_record_task_failure`` (which needs its own
-    # write_txn so can't nest). ``protocol_violation`` and ``billing_blocked``
-    # each flag a deterministic failure (clean-exit-but-still-running, and a
-    # hard billing/quota wall respectively) so we can trip the breaker
-    # immediately instead of incrementing by 1.
-    crash_details: list[tuple[str, int, str, bool, str, bool]] = []
-    # (task_id, pid, claimer, protocol_violation, error_text, billing_blocked)
+    # closes to run ``_record_task_failure`` (which needs its own write_txn so
+    # can't nest). ``protocol_violation`` flags a deterministic failure so the
+    # ordinary breaker can trip immediately instead of incrementing by 1.
+    # Hard billing walls bypass this list: they are explicit human-action
+    # blocks, independent of the task's ordinary retry budget.
+    crash_details: list[tuple[str, int, str, bool, str]] = []
+    # (task_id, pid, claimer, protocol_violation, error_text)
     with write_txn(conn):
         rows = conn.execute(
             "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
@@ -6761,13 +6767,29 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     event_payload["exit_kind"] = kind
                     event_payload["exit_code"] = code
 
-            cur = conn.execute(
-                "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL "
-                "WHERE id = ? AND status = 'running' "
-                "  AND worker_pid = ? AND claim_lock IS ?",
-                (row["id"], pid, row["claim_lock"]),
-            )
+            if billing_blocked:
+                # This sentinel is an account-level hard stop, not another
+                # attempt in the card's normal retry budget. Block directly so
+                # tasks with max_retries > 1 cannot override the decision.
+                # Emit a sticky ``blocked`` event below so the same dispatch
+                # tick's recompute_ready() pass cannot promote it again.
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'blocked', claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL, "
+                    "consecutive_failures = COALESCE(consecutive_failures, 0) + 1, "
+                    "last_failure_error = ? "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (error_text[:500], row["id"], pid, row["claim_lock"]),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL "
+                    "WHERE id = ? AND status = 'running' "
+                    "  AND worker_pid = ? AND claim_lock IS ?",
+                    (row["id"], pid, row["claim_lock"]),
+                )
             if cur.rowcount == 1:
                 # Rate-limited requeues are a clean release, not a crash —
                 # record the run outcome as ``rate_limited`` so the board
@@ -6784,7 +6806,21 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     event_payload,
                     run_id=run_id,
                 )
-                if rate_limited_exit:
+                if billing_blocked:
+                    _append_event(
+                        conn,
+                        row["id"],
+                        "blocked",
+                        {
+                            "reason": error_text,
+                            "source": "billing_blocked",
+                            "exit_code": code,
+                        },
+                        run_id=run_id,
+                    )
+                    crashed.append(row["id"])
+                    auto_blocked.append(row["id"])
+                elif rate_limited_exit:
                     # Stamp the failure-error column so ``check_respawn_guard``
                     # recognizes this as a quota blocker and defers the
                     # respawn until the window clears — WITHOUT touching
@@ -6799,7 +6835,7 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                     crashed.append(row["id"])
                     crash_details.append(
                         (row["id"], pid, row["claim_lock"],
-                         protocol_violation, error_text, billing_blocked)
+                         protocol_violation, error_text)
                     )
     # Outside the main txn: increment the unified failure counter for
     # each crashed task. If the breaker trips, the task transitions
@@ -6810,21 +6846,19 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # because clean-exit-without-transition is deterministic: the next
     # respawn will do exactly the same thing. Better to surface to a
     # human with a clear reason than to loop ``DEFAULT_FAILURE_LIMIT``
-    # times first. Hard billing/quota walls (``billing_blocked``) force the
-    # same immediate trip for the same reason — a depleted balance won't
-    # clear on its own and retrying just burns money (#41805).
-    auto_blocked: list[str] = []
+    # times first. Hard billing/quota walls were already made sticky explicit
+    # blocks above, because neither a per-task retry override nor the later
+    # readiness recomputation may reopen an account-level hard stop (#41805).
     if crash_details:
         # Fingerprint errors to detect systemic failures.
         _fp_counts: dict[str, int] = {}
-        for _, _, _, _, err_text, _ in crash_details:
+        for _, _, _, _, err_text in crash_details:
             fp = _error_fingerprint(err_text)
             _fp_counts[fp] = _fp_counts.get(fp, 0) + 1
-        for tid, pid, claimer, protocol_violation, error_text, billing_blocked in crash_details:
+        for tid, pid, claimer, protocol_violation, error_text in crash_details:
             fp = _error_fingerprint(error_text)
             is_systemic = (
                 not protocol_violation
-                and not billing_blocked
                 and _fp_counts.get(fp, 0) >= 3
             )
             tripped = _record_task_failure(
@@ -6832,7 +6866,8 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                 error=error_text,
                 outcome="crashed",
                 failure_limit=(
-                    1 if (protocol_violation or is_systemic or billing_blocked)
+                    1
+                    if (protocol_violation or is_systemic)
                     else None
                 ),
                 release_claim=False,

@@ -1000,8 +1000,9 @@ def test_classify_worker_exit_recognizes_billing_blocker_sentinel(kanban_home):
 
 def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
     """A hard-billing sentinel exit auto-blocks the task on the FIRST hit
-    (failure_limit=1) and stamps the cause — it must NOT loop/probe forever the
-    way a transient rate-limit requeue does (#41805).
+    even when the card's ordinary retry budget is higher, and stamps the cause
+    — it must NOT loop/probe forever the way a transient rate-limit requeue
+    does (#41805).
 
     Contrast with ``test_rate_limit_exit_requeues_without_counting_failure``
     (transient → released to ``ready``, no failure counted) and
@@ -1015,7 +1016,12 @@ def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
 
     with kb.connect() as conn:
         host = _kb._claimer_id().split(":", 1)[0]
-        tid = kb.create_task(conn, title="billing-wall", assignee="a")
+        tid = kb.create_task(
+            conn,
+            title="billing-wall",
+            assignee="a",
+            max_retries=4,
+        )
 
         pid = 41806
         conn.execute(
@@ -1028,24 +1034,51 @@ def test_billing_blocker_exit_auto_blocks_immediately(kanban_home, monkeypatch):
             pid, _exited_status(_kb.KANBAN_BILLING_BLOCKER_EXIT_CODE)
         )
 
-        crashed = kb.detect_crashed_workers(conn)
+        spawned_ids = []
+        result = kb.dispatch_once(
+            conn,
+            spawn_fn=lambda task, _workspace: spawned_ids.append(task.id),
+        )
         # Hard billing IS a (deterministic) crash — counted, unlike rate-limit.
-        assert tid in crashed
+        assert tid in result.crashed
+        assert tid in result.auto_blocked
         rl = getattr(_kb.detect_crashed_workers, "_last_rate_limited", [])
         assert tid not in rl, "hard billing must NOT be a transient requeue"
 
         task = kb.get_task(conn, tid)
         assert task is not None
-        # Blocked on the FIRST hit — no DEFAULT_FAILURE_LIMIT loop, no cooldown
-        # probe loop.
+        # Blocked on the FIRST hit despite max_retries=4. dispatch_once has
+        # already run recompute_ready(), so this also proves the same tick
+        # cannot silently reopen and respawn the card.
         assert task.status == "blocked", (
             f"hard billing should auto-block immediately, got {task.status}"
         )
+        assert task.max_retries == 4
+        assert task.consecutive_failures == 1
+        assert result.promoted == 0
+        assert spawned_ids == []
         # Cause is surfaced (not a bare 'pid not alive') and matches the
         # respawn-blocker vocabulary.
         assert task.last_failure_error
         assert "billing" in task.last_failure_error.lower()
         assert kb._RESPAWN_BLOCKER_RE.search(task.last_failure_error)
+
+        blocked_events = [
+            event for event in kb.list_events(conn, tid)
+            if event.kind == "blocked"
+        ]
+        assert blocked_events
+        assert blocked_events[-1].payload["source"] == "billing_blocked"
+
+        # The explicit block is sticky on subsequent dispatcher ticks too;
+        # only an operator unblock may retry after credits are restored.
+        second = kb.dispatch_once(
+            conn,
+            spawn_fn=lambda task, _workspace: spawned_ids.append(task.id),
+        )
+        assert second.promoted == 0
+        assert kb.get_task(conn, tid).status == "blocked"
+        assert spawned_ids == []
 
 
 @pytest.mark.parametrize(
