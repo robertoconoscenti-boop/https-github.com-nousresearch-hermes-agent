@@ -1600,6 +1600,33 @@ def init_agent(
     compression_in_place = is_truthy_value(
         _compression_cfg.get("in_place"), default=False
     )
+    # Topic-aware compaction: optional per-topic inventory in summaries.
+    # Off by default for prompt-cache safety.  Enable via
+    #   compression.topic_aware.enabled: true
+    _topic_aware_cfg = _compression_cfg.get("topic_aware", {})
+    if not isinstance(_topic_aware_cfg, dict):
+        _topic_aware_cfg = {}
+    topic_aware_enabled = is_truthy_value(
+        _topic_aware_cfg.get("enabled"), default=False
+    )
+    # Platform whitelist: when not globally enabled, only messaging
+    # platforms get topic-aware compaction.  Desktop/CLI/TUI are excluded
+    # for prompt-cache safety.  The default list mirrors the config schema;
+    # if a platform is missing from both, it won't be activated.
+    _MESSAGING_PLATFORMS = [
+        "dingtalk", "discord", "email", "feishu",
+        "google_chat", "irc", "line", "matrix",
+        "mattermost", "slack", "sms", "teams",
+        "telegram", "wecom", "whatsapp",
+    ]
+    if not topic_aware_enabled:
+        _allowed = _topic_aware_cfg.get("platforms", _MESSAGING_PLATFORMS)
+        if isinstance(_allowed, list) and _allowed:
+            _current_platform = (platform or "cli").lower()
+            if _current_platform in [
+                p.lower() for p in _allowed if isinstance(p, str)
+            ]:
+                topic_aware_enabled = True
     codex_app_server_auto_compaction = str(
         _compression_cfg.get("codex_app_server_auto", "native") or "native"
     ).lower()
@@ -1855,6 +1882,7 @@ def init_agent(
             api_mode=agent.api_mode,
             abort_on_summary_failure=compression_abort_on_summary_failure,
             max_tokens=agent.max_tokens,
+            topic_aware_enabled=topic_aware_enabled,
         )
     _bind_session_state = getattr(agent.context_compressor, "bind_session_state", None)
     if callable(_bind_session_state):

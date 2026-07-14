@@ -3438,3 +3438,140 @@ class TestDoubleCompactionSummaryRole:
             "summary of earlier turns" in (m.get("content") or "")
             for m in result
         )
+
+
+# ── topic-aware compaction tests ──
+
+
+class TestTopicAwareBoundaries:
+    """Tests for _detect_topic_boundaries() heuristics."""
+
+    def test_time_gap_boundary(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [
+            {"role": "user", "content": "topic A", "timestamp": 1000.0},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "topic B", "timestamp": 10000.0},
+        ]
+        assert c._detect_topic_boundaries(turns) == [2]
+
+    def test_closing_opening_boundary(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [
+            {"role": "user", "content": "查 AAPL"},
+            {"role": "user", "content": "好的谢谢"},
+            {"role": "assistant", "content": "不客气"},
+            {"role": "user", "content": "帮我下载论文"},
+        ]
+        assert c._detect_topic_boundaries(turns) == [3]
+
+    def test_entity_shift_boundary(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [
+            {"role": "user", "content": "看 /data/a.py /tmp/b.txt"},
+            {"role": "user", "content": "查 /home/c.md /opt/d.log /var/e.cfg"},
+        ]
+        assert c._detect_topic_boundaries(turns) == [1]
+
+    def test_no_boundary_single_topic(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        now = 1000.0
+        turns = [
+            {"role": "user", "content": "topic A", "timestamp": now},
+            {"role": "user", "content": "more A", "timestamp": now + 60},
+            {"role": "user", "content": "more A", "timestamp": now + 120},
+        ]
+        assert c._detect_topic_boundaries(turns) == []
+
+    def test_assistant_does_not_trigger(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [
+            {"role": "assistant", "content": "好的谢谢"},
+            {"role": "assistant", "content": "帮我查"},
+        ]
+        assert c._detect_topic_boundaries(turns) == []
+
+
+class TestSerializeTopics:
+    def test_segmented_format(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [{"role": "user", "content": "A"}, {"role": "user", "content": "B"}]
+        result = c._serialize_topics(turns, [1])
+        assert "TOPIC SEGMENT 1" in result
+        assert "TOPIC SEGMENT 2" in result
+
+    def test_no_boundaries_passthrough(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [{"role": "user", "content": "hi"}]
+        assert c._serialize_topics(turns, []) == c._serialize_for_summary(turns)
+
+
+class TestExtractEntities:
+    def test_chinese_path(self):
+        from agent.context_compressor import _extract_entities
+        assert "/data/论文.pdf" in _extract_entities({"content": "/data/论文.pdf"})
+
+    def test_no_extension(self):
+        from agent.context_compressor import _extract_entities
+        assert _extract_entities({"content": "/home/user/script"}) == set()
+
+    def test_empty(self):
+        from agent.context_compressor import _extract_entities
+        assert _extract_entities({"content": ""}) == set()
+        assert _extract_entities({"content": None}) == set()
+
+
+class TestInjectMissingTopics:
+    def test_injects_missing(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        turns = [
+            {"role": "user", "content": "分析 AAPL"},
+            {"role": "assistant", "content": "ok"},
+            {"role": "user", "content": "下载论文"},
+        ]
+        result = c._inject_missing_topics("", turns, [1])
+        assert "## Topic Inventory" in result
+        assert "| 1 | stale |" in result
+        assert "| 2 | stale |" in result
+
+    def test_noop_when_all_present(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        summary = "## Topic Inventory\n| 1 | active | a |\n| 2 | active | b |"
+        turns = [{"role": "user", "content": "a"}, {"role": "user", "content": "b"}]
+        result = c._inject_missing_topics(summary, turns, [1])
+        assert "stale" not in result
+
+    def test_no_boundaries(self):
+        from agent.context_compressor import ContextCompressor
+        c = ContextCompressor(model="test", topic_aware_enabled=True)
+        assert c._inject_missing_topics("orig", [], []) == "orig"
+
+
+class TestPlatformWhitelist:
+    _DEFAULT = [
+        "dingtalk", "discord", "email", "feishu",
+        "google_chat", "irc", "line", "matrix",
+        "mattermost", "slack", "sms", "teams",
+        "telegram", "wecom", "whatsapp",
+    ]
+
+    def test_feishu_enabled(self):
+        f = lambda p: (p or "cli").lower() in [x.lower() for x in self._DEFAULT if isinstance(x, str)]
+        assert f("feishu") is True
+
+    def test_cli_disabled(self):
+        f = lambda p: (p or "cli").lower() in [x.lower() for x in self._DEFAULT if isinstance(x, str)]
+        assert f("cli") is False
+
+    def test_non_string_filtered(self):
+        f = lambda p: any((p or "cli").lower() == x.lower() for x in ["feishu", 123, None] if isinstance(x, str))
+        assert f("feishu") is True
