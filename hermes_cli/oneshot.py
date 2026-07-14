@@ -202,6 +202,30 @@ def run_oneshot(
     # the mismatch.  Require the caller to be explicit.  Validate BEFORE the
     # stderr redirect so the message actually reaches the terminal.
     env_model_early = os.getenv("HERMES_INFERENCE_MODEL", "").strip()
+
+    # MoA virtual provider (#56828): normalize BEFORE the provider/model
+    # guard and the stderr redirect. `--provider moa` alone has a
+    # well-defined default (the configured default_preset) so it must not
+    # be rejected by the guard below, and an unknown-preset error must
+    # reach the real stderr — everything inside the redirect goes to
+    # devnull. _run_agent() repeats this normalization for direct callers;
+    # it is idempotent.
+    from hermes_cli.config import load_config as _load_config
+    from hermes_cli.moa_config import resolve_moa_request
+
+    try:
+        _moa = resolve_moa_request(
+            provider,
+            (model or "").strip() or env_model_early,
+            _load_config(),
+            model_explicit=bool((model or "").strip() or env_model_early),
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"hermes -z: {exc}\n")
+        return 2
+    if _moa is not None:
+        provider, model = _moa
+
     if provider and not ((model or "").strip() or env_model_early):
         sys.stderr.write(
             "hermes -z: --provider requires --model (or HERMES_INFERENCE_MODEL). "
@@ -339,6 +363,25 @@ def _run_agent(
     # the caller just asked for.
     effective_provider = (provider or "").strip() or None
     explicit_base_url_from_alias: Optional[str] = None
+
+    # MoA virtual provider (#56828): normalize BEFORE alias/catalog
+    # detection so `-m moa:<preset>` and `--provider moa` resolve onto the
+    # virtual provider instead of leaking the literal string to a real API.
+    from hermes_cli.moa_config import resolve_moa_request
+
+    try:
+        _moa = resolve_moa_request(
+            effective_provider,
+            effective_model,
+            cfg,
+            model_explicit=bool((model or "").strip() or env_model),
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"hermes: {exc}\n")
+        raise SystemExit(2) from exc
+    if _moa is not None:
+        effective_provider, effective_model = _moa
+
     if effective_provider is None and (model or env_model):
         # Only auto-detect when the model was explicitly requested via arg or
         # env var (not when it came from config — that's the "use my defaults"
