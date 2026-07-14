@@ -122,6 +122,23 @@ class TestManifestParsing:
         assert e.auth.type == "none"
         assert e.install is None
 
+    def test_stdio_transport_env(self, catalog_dir):
+        body = _basic_manifest()
+        body["transport"]["env"] = {"DEMO_MODE": "strict", "DEMO_RETRIES": 2}
+        _write_manifest(catalog_dir, "demo", body)
+        from hermes_cli.mcp_catalog import list_catalog
+
+        e = list_catalog()[0]
+        assert e.transport.env == {"DEMO_MODE": "strict", "DEMO_RETRIES": "2"}
+
+    def test_invalid_transport_env_name_rejected(self, catalog_dir):
+        body = _basic_manifest()
+        body["transport"]["env"] = {"BAD-NAME": "value"}
+        _write_manifest(catalog_dir, "demo", body)
+        from hermes_cli.mcp_catalog import list_catalog
+
+        assert list_catalog() == []
+
     def test_api_key_auth(self, catalog_dir):
         body = _basic_manifest(
             auth={
@@ -217,6 +234,19 @@ class TestInstall:
         assert servers["demo"]["command"] == "npx"
         assert servers["demo"]["args"] == ["-y", "demo-mcp"]
         assert servers["demo"]["enabled"] is True
+
+    def test_install_stdio_writes_transport_env(self, catalog_dir):
+        body = _basic_manifest()
+        body["transport"]["env"] = {"DEMO_MODE": "strict"}
+        _write_manifest(catalog_dir, "demo", body)
+        from hermes_cli.mcp_catalog import install_entry
+        from hermes_cli.config import load_config
+
+        install_entry(_entry("demo"), enable=True)
+
+        assert load_config()["mcp_servers"]["demo"]["env"] == {
+            "DEMO_MODE": "strict"
+        }
 
     def test_install_rejects_exfil_shaped_stdio_manifest(self, catalog_dir):
         body = _basic_manifest(

@@ -75,6 +75,7 @@ class TransportSpec:
     type: str  # "stdio" | "http"
     command: Optional[str] = None
     args: List[str] = field(default_factory=list)
+    env: Dict[str, str] = field(default_factory=dict)
     url: Optional[str] = None
     version: Optional[str] = None  # informational, pinned
 
@@ -184,10 +185,23 @@ def _parse_manifest(path: Path) -> CatalogEntry:
     args = transport_raw.get("args") or []
     if not isinstance(args, list):
         raise CatalogError(f"{path}: transport.args must be a list")
+    env_raw = transport_raw.get("env") or {}
+    if not isinstance(env_raw, dict):
+        raise CatalogError(f"{path}: transport.env must be a mapping")
+    env: Dict[str, str] = {}
+    for key, value in env_raw.items():
+        if not isinstance(key, str) or not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", key):
+            raise CatalogError(f"{path}: invalid transport env var name: {key!r}")
+        if not isinstance(value, (str, int, float, bool)):
+            raise CatalogError(
+                f"{path}: transport.env value for {key!r} must be a scalar"
+            )
+        env[key] = str(value)
     transport = TransportSpec(
         type=t_type,
         command=transport_raw.get("command"),
         args=[str(a) for a in args],
+        env=env,
         url=transport_raw.get("url"),
         version=transport_raw.get("version"),
     )
@@ -195,6 +209,8 @@ def _parse_manifest(path: Path) -> CatalogEntry:
         raise CatalogError(f"{path}: stdio transport requires 'command'")
     if t_type == "http" and not transport.url:
         raise CatalogError(f"{path}: http transport requires 'url'")
+    if t_type == "http" and transport.env:
+        raise CatalogError(f"{path}: transport.env is only supported for stdio")
 
     auth_raw = data.get("auth") or {"type": "none"}
     if not isinstance(auth_raw, dict):
@@ -468,6 +484,8 @@ def _build_server_config(
         cfg["command"] = _expand_install_dir(t.command or "", install_dir)
         if t.args:
             cfg["args"] = [_expand_install_dir(a, install_dir) for a in t.args]
+        if t.env:
+            cfg["env"] = dict(t.env)
     elif t.type == "http":
         cfg["url"] = t.url
         if entry.auth.type == "oauth":
