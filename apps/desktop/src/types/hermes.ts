@@ -391,6 +391,8 @@ export interface SessionResumeResponse {
   messages: SessionMessage[]
   resumed: string
   session_id: string
+  /** Epoch seconds the current turn started, or null when idle. */
+  turn_started_at?: number | null
 }
 
 export interface SessionRuntimeInfo {
