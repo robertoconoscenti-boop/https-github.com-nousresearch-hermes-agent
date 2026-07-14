@@ -47,11 +47,26 @@ __all__ = [
 ]
 
 
+# Module-level engine singleton — survives re-registration on model switches
+# so turn_count and compression state are not reset.
+_engine_instance = None
+
+
 def register(ctx):
-    """Register the PromptPrunerEngine with Hermes."""
-    engine = PromptPrunerEngine()
-    ctx.register_context_engine(engine)
-    logger.info("Registered prompt_pruner context engine")
+    """Register the PromptPrunerEngine with Hermes.
+
+    Uses a module-level singleton so that re-registration (which happens
+    on model switches via _load_engine_from_dir) does NOT reset the engine
+    state (_turn_count, compression history, previous summary).
+    """
+    global _engine_instance
+    if _engine_instance is None:
+        _engine_instance = PromptPrunerEngine()
+        logger.info("Registered prompt_pruner context engine (new instance)")
+    else:
+        logger.info("Re-registering prompt_pruner context engine (preserving existing state: turn_count=%d)",
+                    _engine_instance._turn_count)
+    ctx.register_context_engine(_engine_instance)
 
 
 def is_available() -> bool:

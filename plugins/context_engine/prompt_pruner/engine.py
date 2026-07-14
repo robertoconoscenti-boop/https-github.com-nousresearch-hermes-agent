@@ -122,6 +122,8 @@ class PromptPrunerEngine(ContextEngine):
         # Track turns for periodic pruning
         if prompt > 0:
             self._turn_count += 1
+            logger.info("PromptPruner turn count: %d (prompt_tokens=%d, threshold=%d, context_length=%d)",
+                        self._turn_count, prompt, self.threshold_tokens, self.context_length)
 
     def maybe_run_periodic_prune(self, messages: List[Dict[str, Any]]) -> Optional[List[Dict[str, Any]]]:
         """
@@ -132,33 +134,53 @@ class PromptPrunerEngine(ContextEngine):
         messages if pruning was applied, None otherwise.
         """
         if not self._periodic_prune_enabled:
+            logger.info("Periodic prune: disabled, skipping (turn=%d)", self._turn_count)
             return None
 
         if self._turn_count % self._periodic_prune_interval != 0:
+            logger.info("Periodic prune: not due yet (turn=%d, interval=%d, next at turn %d)",
+                        self._turn_count, self._periodic_prune_interval,
+                        self._turn_count + (self._periodic_prune_interval - self._turn_count % self._periodic_prune_interval))
             return None
 
-        if len(messages) < self._protect_first_n + self._protect_last_n + 3:
+        _msg_count = len(messages)
+        _min_needed = self._protect_first_n + self._protect_last_n + 3
+        if _msg_count < _min_needed:
+            logger.info("Periodic prune: due at turn %d but skipped — only %d messages (need >= %d: protect_first=%d + protect_last=%d + 3)",
+                        self._turn_count, _msg_count, _min_needed, self._protect_first_n, self._protect_last_n)
             return None
 
-        logger.debug("Periodic pruning triggered at turn %d", self._turn_count)
+        logger.info("Periodic prune: FIRED at turn %d on %d messages", self._turn_count, _msg_count)
         pruned_messages, report = prune_hermes_messages(messages)
 
         if report.output_count < report.input_count:
+            _before_tokens = estimate_tokens_hermes(messages)
+            _after_tokens = estimate_tokens_hermes(pruned_messages)
             logger.info(
-                "Periodic pruning: %d -> %d messages (%.1f%% reduction)",
+                "Periodic pruning: %d -> %d messages (%.1f%% reduction), est tokens %d -> %d (%.1f%%)",
                 report.input_count, report.output_count,
-                100 * (1 - report.output_count / max(1, report.input_count))
+                100 * (1 - report.output_count / max(1, report.input_count)),
+                _before_tokens, _after_tokens,
+                100 * (1 - _after_tokens / max(1, _before_tokens))
             )
             return pruned_messages
 
+        logger.info("Periodic prune: ran at turn %d but nothing to remove (%d -> %d messages)",
+                    self._turn_count, report.input_count, report.output_count)
         return None
 
     def should_compress(self, prompt_tokens: int = None) -> bool:
         """Return True if compaction should fire this turn."""
         tokens = prompt_tokens or self.last_prompt_tokens
         if not tokens or not self.threshold_tokens:
+            logger.info("should_compress: SKIP (tokens=%s, threshold=%s — one is zero/falsy)",
+                        tokens, self.threshold_tokens)
             return False
-        return tokens >= self.threshold_tokens
+        result = tokens >= self.threshold_tokens
+        logger.info("should_compress: %s (tokens=%d vs threshold=%d [%d%% of %d context])",
+                    result, tokens, self.threshold_tokens,
+                    int(100 * tokens / max(1, self.context_length)), self.context_length)
+        return result
 
     def should_compress_preflight(self, messages: List[Dict[str, Any]]) -> bool:
         """
@@ -321,6 +343,30 @@ class PromptPrunerEngine(ContextEngine):
     # -------------------------------------------------------------------------
     # Optional lifecycle hooks
     # -------------------------------------------------------------------------
+
+    def update_model(
+        self,
+        model: str,
+        context_length: int,
+        base_url: str = "",
+        api_key: str = "",
+        provider: str = "",
+        api_mode: str = "",
+    ) -> None:
+        """Called on model switch. Preserves turn_count and compression state."""
+        old_turn_count = self._turn_count
+        old_context_length = self.context_length
+        old_threshold = self.threshold_tokens
+
+        self.context_length = context_length
+        self.threshold_tokens = int(context_length * self._prune_threshold)
+
+        logger.info(
+            "PromptPruner update_model: model=%s context_length %d->%d threshold %d->%d "
+            "(turn_count PRESERVED at %d)",
+            model, old_context_length, context_length, old_threshold,
+            self.threshold_tokens, old_turn_count,
+        )
 
     def on_session_start(self, session_id: str, **kwargs) -> None:
         """Called when a new conversation session begins."""

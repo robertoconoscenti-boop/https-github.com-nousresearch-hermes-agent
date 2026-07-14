@@ -17693,7 +17693,7 @@ import uuid as _ri_uuid
 
 class _RuleInjectorTriggerBase(BaseModel):
     """Base model for trigger configuration."""
-    type: str  # keyword | regex | tool_name | tool_result_contains | result_truncated | empty_result | attempt_count | post_compaction | compound | result_contains_keywords
+    type: str  # keyword | regex | tool_name | tool_result_contains | result_truncated | empty_result | attempt_count | post_compaction | compound | result_contains_keywords | semantic | keyword_flexible
     scope: Optional[str] = "latest_user_message"
     keywords: Optional[List[str]] = None
     patterns: Optional[List[str]] = None
@@ -17706,6 +17706,10 @@ class _RuleInjectorTriggerBase(BaseModel):
     empty_result: Optional[bool] = False
     result_contains_keywords: Optional[List[str]] = None
     conditions: Optional[List[Dict[str, Any]]] = None
+    # Semantic matching fields
+    references: Optional[List[str]] = None  # reference phrases for semantic similarity
+    threshold: Optional[float] = 0.75  # cosine similarity threshold (0-1)
+    operator: Optional[str] = "and"  # compound operator: "and" | "or"
 
 
 class _RuleInjectorInjectBase(BaseModel):
@@ -17772,9 +17776,9 @@ def _validate_trigger_for_hook(hook: str, trigger: dict) -> None:
     """Validate that trigger type is compatible with the hook."""
     trigger_type = trigger.get("type", "keyword")
     valid_for_hook = {
-        "pre_llm_call": {"keyword", "regex", "attempt_count", "post_compaction", "compound"},
-        "transform_tool_result": {"tool_name", "tool_result_contains", "result_truncated", "empty_result", "result_contains_keywords", "compound"},
-        "pre_verify": {"keyword", "attempt_count", "compound"},
+        "pre_llm_call": {"keyword", "regex", "attempt_count", "post_compaction", "compound", "semantic", "keyword_flexible"},
+        "transform_tool_result": {"tool_name", "tool_result_contains", "result_truncated", "empty_result", "result_contains_keywords", "compound", "semantic", "keyword_flexible"},
+        "pre_verify": {"keyword", "attempt_count", "compound", "semantic", "keyword_flexible"},
     }
     if hook not in valid_for_hook:
         raise HTTPException(status_code=400, detail=f"Unknown hook: {hook}")
@@ -17953,7 +17957,9 @@ async def get_trigger_types(request: Request):
             {"value": "regex", "label": "Regex Match", "description": "Match regex patterns"},
             {"value": "attempt_count", "label": "Attempt Count", "description": "Fire after N fix attempts on same problem"},
             {"value": "post_compaction", "label": "Post Compaction", "description": "Fire after conversation compaction"},
-            {"value": "compound", "label": "Compound (AND)", "description": "All sub-conditions must match"},
+            {"value": "compound", "label": "Compound (AND/OR)", "description": "Combine multiple sub-conditions with AND or OR logic"},
+            {"value": "semantic", "label": "Semantic Match", "description": "Match using sentence-transformer embeddings (cosine similarity ≥ threshold)"},
+            {"value": "keyword_flexible", "label": "Keyword (Flexible)", "description": "Substring match without word boundaries — works in JSON/tool results"},
         ],
         "transform_tool_result": [
             {"value": "tool_name", "label": "Tool Name", "description": "Fire when specific tool is called"},
@@ -17961,12 +17967,16 @@ async def get_trigger_types(request: Request):
             {"value": "result_truncated", "label": "File Truncated", "description": "Fire when read_file returns truncated result"},
             {"value": "empty_result", "label": "Empty Result", "description": "Fire when tool returns empty/zero results"},
             {"value": "result_contains_keywords", "label": "Result Has Keywords", "description": "Match source code keywords in result"},
-            {"value": "compound", "label": "Compound (AND)", "description": "All sub-conditions must match"},
+            {"value": "compound", "label": "Compound (AND/OR)", "description": "Combine multiple sub-conditions with AND or OR logic"},
+            {"value": "semantic", "label": "Semantic Match", "description": "Match using sentence-transformer embeddings (cosine similarity ≥ threshold)"},
+            {"value": "keyword_flexible", "label": "Keyword (Flexible)", "description": "Substring match without word boundaries — works in JSON/tool results"},
         ],
         "pre_verify": [
             {"value": "keyword", "label": "Keyword Match", "description": "Match keywords in recent context"},
             {"value": "attempt_count", "label": "Attempt Count", "description": "Fire after N fix attempts"},
-            {"value": "compound", "label": "Compound (AND)", "description": "All sub-conditions must match"},
+            {"value": "compound", "label": "Compound (AND/OR)", "description": "Combine multiple sub-conditions with AND or OR logic"},
+            {"value": "semantic", "label": "Semantic Match", "description": "Match using sentence-transformer embeddings (cosine similarity ≥ threshold)"},
+            {"value": "keyword_flexible", "label": "Keyword (Flexible)", "description": "Substring match without word boundaries — works in JSON/tool results"},
         ],
     }
     
@@ -18014,6 +18024,183 @@ async def serve_rule_injector_dashboard(request: Request):
         html,
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
+
+
+# ═══════════════════════════════════════════════════════════════
+# BENCHMARK ROUTES — Hermes Harness Proficiency Benchmark
+# All routes registered BEFORE mount_spa(app) to avoid catch-all shadowing.
+# ═══════════════════════════════════════════════════════════════
+
+import threading as _threading
+
+# Import benchmark engine (lazy — degrades gracefully if benchmark plugin missing)
+_benchmark_engine = None
+
+def _get_benchmark_engine():
+    global _benchmark_engine
+    if _benchmark_engine is not None:
+        return _benchmark_engine
+    try:
+        import importlib.util as _ilu
+        _bench_path = Path.home() / ".hermes" / "plugins" / "benchmark" / "benchmark.py"
+        if not _bench_path.exists():
+            return None
+        _spec = _ilu.spec_from_file_location("benchmark_engine", _bench_path)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _benchmark_engine = _mod
+        return _benchmark_engine
+    except Exception as exc:
+        _log.warning("Failed to load benchmark engine: %s", exc)
+        return None
+
+
+# Track running benchmark in background
+_benchmark_thread = None
+_benchmark_current_run = None
+
+
+@app.get("/benchmark")
+async def serve_benchmark_dashboard(request: Request):
+    """Serve the standalone benchmark.html with session token injected."""
+    b_path = WEB_DIST / "benchmark.html"
+    if not b_path.exists():
+        raise HTTPException(status_code=404, detail="benchmark.html not found")
+    html = b_path.read_text(encoding="utf-8")
+    token = _SESSION_TOKEN
+    bootstrap = f'<script>window.__HERMES_SESSION_TOKEN__="{token}";</script>'
+    html = html.replace("</head>", f"{bootstrap}</head>", 1)
+    return HTMLResponse(
+        html,
+        headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+    )
+
+
+@app.get("/api/benchmark/task-sets")
+async def benchmark_get_task_sets():
+    """List available benchmark task sets."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.load_task_sets()
+
+
+@app.get("/api/benchmark/config-profiles")
+async def benchmark_get_profiles():
+    """List available config profiles."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.load_config_profiles()
+
+
+@app.post("/api/benchmark/runs")
+async def benchmark_start_run(body: dict):
+    """Start a new benchmark run in a background thread."""
+    global _benchmark_thread, _benchmark_current_run
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+
+    if engine.is_run_in_progress() or (_benchmark_thread and _benchmark_thread.is_alive()):
+        raise HTTPException(status_code=409, detail="A benchmark run is already in progress")
+
+    task_set = body.get("task_set")
+    config_profile = body.get("config_profile")
+    model = body.get("model")
+    provider = body.get("provider")
+
+    if not task_set or not config_profile:
+        raise HTTPException(status_code=400, detail="task_set and config_profile are required")
+
+    # Start run in background thread (blocking call)
+    def _run():
+        global _benchmark_current_run
+        try:
+            _benchmark_current_run = engine.run_benchmark(task_set, config_profile, model, provider)
+        except Exception as exc:
+            _log.error("Benchmark run failed: %s", exc)
+            _benchmark_current_run = {"error": str(exc)}
+
+    _benchmark_thread = _threading.Thread(target=_run, daemon=True)
+    _benchmark_thread.start()
+
+    # Generate a run ID immediately by checking DB
+    import time as _time
+    _time.sleep(0.5)  # Give thread time to create the DB row
+    db = engine.get_db()
+    try:
+        row = db.execute(
+            "SELECT id FROM runs WHERE status='running' ORDER BY started_at DESC LIMIT 1"
+        ).fetchone()
+        run_id = row["id"] if row else "pending"
+    finally:
+        db.close()
+
+    return {"run_id": run_id, "status": "started", "task_set": task_set, "config_profile": config_profile}
+
+
+@app.get("/api/benchmark/runs")
+async def benchmark_list_runs():
+    """List all benchmark runs."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.list_runs()
+
+
+@app.get("/api/benchmark/runs/{run_id}")
+async def benchmark_get_run(run_id: str):
+    """Get details of a specific run."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    run = engine.get_run(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return run
+
+
+@app.get("/api/benchmark/runs/{run_id}/results")
+async def benchmark_get_run_results(run_id: str):
+    """Get task results for a specific run."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    return engine.get_run_results(run_id)
+
+
+@app.delete("/api/benchmark/runs/{run_id}")
+async def benchmark_delete_run(run_id: str):
+    """Delete a benchmark run."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    deleted = engine.delete_run(run_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Run not found")
+    return {"ok": True, "deleted": run_id}
+
+
+@app.get("/api/benchmark/compare")
+async def benchmark_compare_runs(runs: str):
+    """Compare multiple runs. Pass run IDs as comma-separated query param."""
+    engine = _get_benchmark_engine()
+    if not engine:
+        raise HTTPException(status_code=503, detail="Benchmark engine not available")
+    run_ids = [r.strip() for r in runs.split(",") if r.strip()]
+    if len(run_ids) < 2:
+        raise HTTPException(status_code=400, detail="Provide at least 2 run IDs")
+    comparison = engine.compare_runs(run_ids)
+    # Enrich with task results
+    for rid, run in comparison.items():
+        run["task_results"] = engine.get_run_results(rid)
+    return comparison
+
+
+# ═══════════════════════════════════════════════════════════════
+# END BENCHMARK ROUTES
+# ═══════════════════════════════════════════════════════════════
 
 
 mount_spa(app)
