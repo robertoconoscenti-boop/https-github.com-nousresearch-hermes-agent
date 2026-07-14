@@ -354,6 +354,54 @@ def test_user_role_fossil_does_not_satisfy_surviving_user_guard():
     assert all("removed user-role handoff" not in str(msg.get("content", "")) for msg in result)
 
 
+def test_all_tail_messages_are_fossils_leaves_head_plus_summary_only():
+    """An all-fossil protected tail still emits the fresh summary."""
+    compressor = _compressor(protect_first_n=1)
+    msgs = [
+        {"role": "system", "content": "system prompt"},
+        {"role": "user", "content": "task one"},
+        {"role": "assistant", "content": "answer one"},
+        {"role": "user", "content": "task two"},
+        {"role": "assistant", "content": f"{SUMMARY_PREFIX}\nstacked fossil one"},
+        {"role": "user", "content": f"{SUMMARY_PREFIX}\nstacked fossil two"},
+    ]
+
+    with patch.object(ContextCompressor, "_find_tail_cut_by_tokens", return_value=4):
+        with patch(
+            "agent.context_compressor.call_llm",
+            return_value=_response("fresh summary"),
+        ):
+            result = compressor.compress(msgs, focus_topic="all-fossil tail")
+
+    assert result
+    assert sum(
+        1 for msg in result if ContextCompressor._is_context_summary_message(msg)
+    ) == 1
+    assert all("stacked fossil" not in str(msg.get("content", "")) for msg in result)
+
+
+def test_abort_on_summary_failure_preserves_wide_fossil_search_on_retry():
+    """An aborted first attempt keeps restart-wide fossil healing on retry."""
+    compressor = _compressor(protect_first_n=3)
+    compressor.abort_on_summary_failure = True
+    old_summary = "ABORT-RETRY-OLD-SUMMARY"
+    msgs = _messages_with_default_handoff(old_summary)
+
+    with patch.object(compressor, "_generate_summary", return_value=None):
+        unchanged = compressor.compress(msgs)
+
+    assert unchanged == msgs
+    assert compressor.compression_count == 0
+
+    with patch(
+        "agent.context_compressor.call_llm",
+        return_value=_response("fresh summary"),
+    ):
+        result = compressor.compress(msgs, focus_topic="abort retry")
+
+    assert all(old_summary not in str(msg.get("content", "")) for msg in result)
+
+
 def test_forced_leading_merged_summary_strips_live_tail_from_summary_body():
     """Rehydrating a forced-leading merged summary should ignore live tail."""
     merged = (

@@ -2359,8 +2359,9 @@ This compaction should PRIORITISE preserving all information related to the focu
         # would leak the boundary directive into the iterative-update
         # summarizer prompt (and the marker is re-appended on insertion anyway).
         # Forced user-leading merged summaries keep the live tail request after
-        # this marker, so truncate at the marker even when it is not the final
-        # content.
+        # this reserved protocol boundary, so truncate at its first occurrence
+        # even when it is not the final content. Summary generation prompts must
+        # keep this exact marker out of user-derived summary prose.
         marker_idx = text.find(_SUMMARY_END_MARKER)
         if marker_idx >= 0:
             text = text[:marker_idx].rstrip()
@@ -2575,7 +2576,12 @@ This compaction should PRIORITISE preserving all information related to the focu
         self,
         messages: List[Dict[str, Any]],
     ) -> tuple[int, int]:
-        """Return the bounded transcript region that can indicate restart decay."""
+        """Return the bounded transcript region that can indicate restart decay.
+
+        The probe always contains the entire undecayed protected head; the
+        extra messages only cover the small handoff/ack cluster that may follow
+        it and do not participate in that load-bearing containment invariant.
+        """
         if not messages or self.protect_first_n <= 0:
             return 0, 0
         first_non_system = 1 if messages[0].get("role") == "system" else 0
@@ -3133,6 +3139,8 @@ This compaction should PRIORITISE preserving all information related to the focu
         summary_search_start = 1 if messages and messages[0].get("role") == "system" else 0
         summary_search_end = compress_end
         if self.compression_count < 1 and not self._previous_summary:
+            # An aborted summary attempt leaves both fields unchanged, so its
+            # retry deliberately retains this transcript-wide self-heal scan.
             summary_search_end = len(messages)
         summary_search_end = min(len(messages), summary_search_end)
         summary_indices: set[int] = set()
@@ -3178,7 +3186,11 @@ This compaction should PRIORITISE preserving all information related to the focu
                 self.threshold_percent * 100,
                 self.threshold_tokens,
             )
-            tail_msgs = n_messages - tail_start
+            tail_msgs = sum(
+                1
+                for idx in range(tail_start, n_messages)
+                if idx not in summary_indices
+            )
             logger.info(
                 "Summarizing turns %d-%d (%d turns), protecting %d head + %d tail messages",
                 compress_start + 1,
