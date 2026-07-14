@@ -917,6 +917,15 @@ def run_conversation(
         # the OpenAI SDK. Sanitizing here prevents the 3-retry cycle.
         _sanitize_messages_surrogates(api_messages)
 
+        # Strip assistant messages with empty content AND non-empty
+        # tool_calls (#63200) — strict providers like DeepSeek reject
+        # them with HTTP 400. Internal `messages` is untouched so session
+        # persistence and resume keep the full transcript; only the
+        # outgoing wire-format copy is filtered. The function returns
+        # a new list — assign back to api_messages.
+        from agent.message_sanitization import strip_empty_content_assistant_tool_calls
+        api_messages = strip_empty_content_assistant_tool_calls(api_messages)
+
         # Calculate approximate request size for logging
         total_chars = sum(len(str(msg)) for msg in api_messages)
         approx_tokens = estimate_messages_tokens_rough(api_messages)
