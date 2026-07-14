@@ -18198,6 +18198,64 @@ async def benchmark_compare_runs(runs: str):
     return comparison
 
 
+@app.get("/api/benchmark/models")
+async def benchmark_get_models():
+    """Return all configured models and providers for the dropdown selectors."""
+    result: dict[str, list[str]] = {}
+
+    # 1. Read providers from config.yaml
+    try:
+        config = load_config()
+        providers_cfg = config.get("providers", {})
+        for prov_name, prov_cfg in providers_cfg.items():
+            models_list = list(prov_cfg.get("models", []) or [])
+            if models_list:
+                result[prov_name] = sorted(models_list)
+        # Also include the default model/provider
+        default_model = config.get("model", {}).get("default", "")
+        default_provider = config.get("model", {}).get("provider", "")
+        if default_model and default_provider:
+            result.setdefault(default_provider, [])
+            if default_model not in result[default_provider]:
+                result[default_provider].insert(0, default_model)
+            result[default_provider] = sorted(set(result[default_provider]))
+    except Exception as exc:
+        _log.warning("benchmark: failed to read config providers: %s", exc)
+
+    # 2. Read from models_dev_cache.json (rich model catalog)
+    cache_path = get_hermes_home() / "models_dev_cache.json"
+    if cache_path.exists():
+        try:
+            cache = json.loads(cache_path.read_text(encoding="utf-8"))
+            for prov_id, prov_data in cache.items():
+                if not isinstance(prov_data, dict):
+                    continue
+                models = prov_data.get("models", {})
+                if isinstance(models, dict) and models:
+                    # Filter to chat/text models (skip embedding, image, etc.)
+                    chat_models = sorted(
+                        m_id for m_id, m_info in models.items()
+                        if isinstance(m_info, dict) and
+                        m_info.get("modality", "text") in ("text", "chat", None) and
+                        "embed" not in m_id.lower() and
+                        "bge-" not in m_id.lower() and
+                        "paligemma" not in m_id.lower()
+                    )
+                    if chat_models:
+                        display_name = prov_data.get("name", prov_id)
+                        # Use the provider id as key for consistency
+                        result.setdefault(prov_id, [])
+                        existing = set(result[prov_id])
+                        for m in chat_models:
+                            if m not in existing:
+                                result[prov_id].append(m)
+                        result[prov_id] = sorted(set(result[prov_id]))
+        except Exception as exc:
+            _log.warning("benchmark: failed to read models cache: %s", exc)
+
+    return {"providers": result}
+
+
 # ═══════════════════════════════════════════════════════════════
 # END BENCHMARK ROUTES
 # ═══════════════════════════════════════════════════════════════
