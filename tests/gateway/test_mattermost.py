@@ -2,6 +2,7 @@
 import json
 import os
 import time
+from types import SimpleNamespace
 import pytest
 from unittest.mock import MagicMock, patch, AsyncMock
 
@@ -1084,3 +1085,420 @@ async def test_mattermost_dm_post_does_not_seed_thread_root():
     msg_event = adapter.handle_message.call_args[0][0]
     assert msg_event.source.thread_id is None
     assert msg_event.source.message_id == "dm_post_123"
+
+
+# ---------------------------------------------------------------------------
+# _api_delete + delete_message
+# ---------------------------------------------------------------------------
+
+import asyncio
+
+
+def _run(coro):
+    """Run an async coroutine in a temporary event loop."""
+    return asyncio.get_event_loop().run_until_complete(coro)
+
+
+class TestMattermostDeleteMessage:
+    """delete_message uses _api_delete → DELETE /api/v4/posts/{id}."""
+
+    @pytest.fixture
+    def adapter(self):
+        from plugins.platforms.mattermost.adapter import MattermostAdapter
+
+        a = object.__new__(MattermostAdapter)
+        a._base_url = "https://mm.example.com"
+        a._token = "test-token"
+        a._session = MagicMock()
+        return a
+
+    def test_delete_message_success(self, adapter):
+        """Returns True when the API returns {\"status\": \"OK\"}."""
+        adapter._api_delete = AsyncMock(return_value={"status": "OK"})
+        result = _run(adapter.delete_message("channel123", "post_abc"))
+        adapter._api_delete.assert_awaited_once_with("posts/post_abc")
+        assert result is True
+
+    def test_delete_message_api_error(self, adapter):
+        """Returns False when the API returns an empty dict (HTTP error)."""
+        adapter._api_delete = AsyncMock(return_value={})
+        result = _run(adapter.delete_message("channel123", "post_abc"))
+        assert result is False
+
+    def test_delete_message_wrong_status(self, adapter):
+        """Returns False when status value is not 'OK'."""
+        adapter._api_delete = AsyncMock(return_value={"status": "error"})
+        result = _run(adapter.delete_message("channel123", "post_abc"))
+        assert result is False
+
+    def test_api_delete_issues_delete_request(self, adapter):
+        """_api_delete calls session.delete with correct URL and headers."""
+        # Patch aiohttp inside the adapter module so this test works in
+        # envs without aiohttp installed (aiohttp is an optional dep here).
+        import sys
+        import types
+
+        mock_resp = AsyncMock()
+        mock_resp.status = 200
+        mock_resp.json = AsyncMock(return_value={"status": "OK"})
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+
+        adapter._session.delete = MagicMock(return_value=mock_resp)
+
+        # Provide a minimal aiohttp stub so the import inside _api_delete works.
+        fake_aiohttp = types.ModuleType("aiohttp")
+        fake_aiohttp.ClientError = Exception
+        fake_aiohttp.ClientTimeout = MagicMock(return_value=None)
+        with patch.dict(sys.modules, {"aiohttp": fake_aiohttp}):
+            result = _run(adapter._api_delete("posts/post_xyz"))
+
+        adapter._session.delete.assert_called_once()
+        call_args = adapter._session.delete.call_args
+        assert "posts/post_xyz" in call_args[0][0]
+        assert result == {"status": "OK"}
+
+    def test_api_delete_logs_and_returns_empty_on_http_error(self, adapter):
+        """_api_delete returns {} on HTTP 4xx/5xx."""
+        import sys
+        import types
+
+        mock_resp = AsyncMock()
+        mock_resp.status = 404
+        mock_resp.text = AsyncMock(return_value="post not found")
+        mock_resp.__aenter__ = AsyncMock(return_value=mock_resp)
+        mock_resp.__aexit__ = AsyncMock(return_value=False)
+
+        adapter._session.delete = MagicMock(return_value=mock_resp)
+
+        fake_aiohttp = types.ModuleType("aiohttp")
+        fake_aiohttp.ClientError = Exception
+        fake_aiohttp.ClientTimeout = MagicMock(return_value=None)
+        with patch.dict(sys.modules, {"aiohttp": fake_aiohttp}):
+            result = _run(adapter._api_delete("posts/gone"))
+
+        assert result == {}
+
+
+# ---------------------------------------------------------------------------
+# Live-thinking bubble: concurrency / race-safety
+#
+# The gateway schedules one _update_live_bubble coroutine per completed thought
+# onto a single event loop. Without serialization, two thoughts that complete
+# near-simultaneously can both observe an empty post-id list, both send, and
+# orphan one post (tracked for neither edit nor delete). The production code
+# guards the whole read-decide-write section with an asyncio.Lock. These tests
+# reproduce that exact critical section and prove: exactly one post is ever
+# created, every later thought edits it in place, and nothing is orphaned.
+# ---------------------------------------------------------------------------
+class TestLiveThinkingBubbleConcurrency:
+    """asyncio.Lock around the bubble update must prevent duplicate/orphan posts."""
+
+    @staticmethod
+    def _make_bubble_updater(post_ids, lock, adapter, chat_id="chan_1"):
+        """Build an _update_live_bubble closure identical in shape to gateway/run.py."""
+        async def _update_live_bubble(bubble_text):
+            async with lock:
+                existing_id = post_ids[0] if post_ids else None
+                edit_ok = False
+                if existing_id:
+                    res = await adapter.edit_message(chat_id, existing_id, bubble_text)
+                    edit_ok = getattr(res, "success", False)
+                if not edit_ok:
+                    send_res = await adapter.send(chat_id, bubble_text)
+                    new_id = getattr(send_res, "message_id", None)
+                    if getattr(send_res, "success", False) and new_id:
+                        if post_ids:
+                            post_ids[0] = str(new_id)
+                        else:
+                            post_ids.append(str(new_id))
+        return _update_live_bubble
+
+    class _FakeAdapter:
+        """send() mints sequential ids; edit_message() succeeds only for the live id."""
+        def __init__(self):
+            self.sent = []
+            self.edited = []
+            self._counter = 0
+            self._live_id = None
+
+        async def send(self, chat_id, text, **kwargs):
+            # Yield control so concurrent tasks can interleave at the await point.
+            await asyncio.sleep(0)
+            self._counter += 1
+            mid = f"post_{self._counter}"
+            self.sent.append(mid)
+            self._live_id = mid
+            return SimpleNamespace(success=True, message_id=mid)
+
+        async def edit_message(self, chat_id, message_id, text, **kwargs):
+            await asyncio.sleep(0)
+            self.edited.append((message_id, text))
+            # An edit only succeeds against the post that actually exists.
+            ok = message_id == self._live_id
+            return SimpleNamespace(success=ok, message_id=message_id)
+
+    @pytest.mark.asyncio
+    async def test_concurrent_updates_create_single_post_no_orphans(self):
+        """20 simultaneous thoughts → exactly 1 send, 19 edits, 1 tracked id."""
+        post_ids = []
+        lock = asyncio.Lock()
+        fake = self._FakeAdapter()
+        update = self._make_bubble_updater(post_ids, lock, fake)
+
+        await asyncio.gather(*(update(f"thought {i}") for i in range(20)))
+
+        # Exactly one post ever created — no duplicates, no orphans.
+        assert len(fake.sent) == 1, f"expected 1 send, got {len(fake.sent)}: {fake.sent}"
+        # Every subsequent thought edited that one post in place.
+        assert len(fake.edited) == 19
+        # Exactly one id is tracked, and it's the one that was sent.
+        assert post_ids == [fake.sent[0]]
+        # Every edit targeted the live post — nothing edited a stale/orphan id.
+        assert all(mid == fake.sent[0] for mid, _ in fake.edited)
+
+    @pytest.mark.asyncio
+    async def test_serialized_updates_behave_identically(self):
+        """Sequential awaits (the common case) must give the same single-post result."""
+        post_ids = []
+        lock = asyncio.Lock()
+        fake = self._FakeAdapter()
+        update = self._make_bubble_updater(post_ids, lock, fake)
+
+        for i in range(5):
+            await update(f"thought {i}")
+
+        assert len(fake.sent) == 1
+        assert len(fake.edited) == 4
+        assert post_ids == [fake.sent[0]]
+
+    @pytest.mark.asyncio
+    async def test_first_send_failure_then_recovery_creates_one_post(self):
+        """If the very first send fails, the next thought must still create exactly one post."""
+        post_ids = []
+        lock = asyncio.Lock()
+
+        class _FlakyAdapter(self._FakeAdapter):
+            def __init__(self):
+                super().__init__()
+                self._fail_next_send = True
+
+            async def send(self, chat_id, text, **kwargs):
+                await asyncio.sleep(0)
+                if self._fail_next_send:
+                    self._fail_next_send = False
+                    return SimpleNamespace(success=False, message_id=None)
+                return await super().send(chat_id, text, **kwargs)
+
+        fake = _FlakyAdapter()
+        update = self._make_bubble_updater(post_ids, lock, fake)
+
+        await asyncio.gather(*(update(f"thought {i}") for i in range(4)))
+
+        # First send failed (no id tracked), later sends produce exactly one post.
+        assert len(post_ids) == 1
+        assert post_ids[0] in fake.sent
+        # No edit ever targeted a None / orphan id.
+        assert all(mid is not None for mid, _ in fake.edited)
+
+
+class TestLiveThinkingFooterEditAppend:
+    """Runtime footer must edit-append onto a replaced live-thinking bubble
+    instead of firing as its own standalone trailing post — mirrors the
+    already_sent trailing-footer branch in gateway/run.py."""
+
+    @staticmethod
+    async def _deliver_trailing_footer(footer_line, agent_result, adapter, chat_id="chan_1"):
+        """Mirrors the already_sent trailing-footer branch in gateway/run.py:
+        edit-append the footer onto the bubble post that was just replaced
+        with the final answer when known; otherwise (or if that edit fails)
+        fall back to the standalone trailing send so the footer is never lost.
+        """
+        lt_final_post_id = agent_result.get("live_thinking_final_post_id")
+        footer_edited = False
+        if lt_final_post_id:
+            try:
+                lt_final_content = agent_result.get("live_thinking_final_content") or ""
+                res = await adapter.edit_message(
+                    chat_id, lt_final_post_id, f"{lt_final_content}\n\n{footer_line}", finalize=True,
+                )
+                footer_edited = bool(getattr(res, "success", False))
+            except Exception:
+                footer_edited = False
+        if not footer_edited:
+            await adapter.send(chat_id, footer_line)
+        return footer_edited
+
+    class _FakeAdapter:
+        """edit_message()/send() outcomes are configurable per test."""
+        def __init__(self, edit_succeeds=True, raise_on_edit=False):
+            self.sent = []
+            self.edited = []
+            self._edit_succeeds = edit_succeeds
+            self._raise_on_edit = raise_on_edit
+
+        async def edit_message(self, chat_id, message_id, content, **kwargs):
+            if self._raise_on_edit:
+                raise RuntimeError("simulated edit failure")
+            self.edited.append((message_id, content))
+            return SimpleNamespace(success=self._edit_succeeds, message_id=message_id)
+
+        async def send(self, chat_id, text, **kwargs):
+            self.sent.append(text)
+            return SimpleNamespace(success=True, message_id="footer_post")
+
+    @pytest.mark.asyncio
+    async def test_footer_edit_appended_to_bubble_no_trailing_send(self):
+        """Bubble replace + footer enabled: footer is edit-appended onto the
+        bubble post, with zero separate footer send."""
+        adapter = self._FakeAdapter(edit_succeeds=True)
+        agent_result = {
+            "already_sent": True,
+            "live_thinking_final_post_id": "bubble_1",
+            "live_thinking_final_content": "the final answer",
+        }
+
+        edited = await self._deliver_trailing_footer("model: x | 123 tok", agent_result, adapter)
+
+        assert edited is True
+        assert adapter.edited == [("bubble_1", "the final answer\n\nmodel: x | 123 tok")]
+        assert adapter.sent == []
+
+    @pytest.mark.asyncio
+    async def test_footer_edit_fails_falls_back_to_trailing_send(self):
+        """Edit-append failing (success=False) must not swallow the footer:
+        the trailing-send fallback fires and the footer is still delivered."""
+        adapter = self._FakeAdapter(edit_succeeds=False)
+        agent_result = {
+            "already_sent": True,
+            "live_thinking_final_post_id": "bubble_1",
+            "live_thinking_final_content": "the final answer",
+        }
+
+        edited = await self._deliver_trailing_footer("model: x | 123 tok", agent_result, adapter)
+
+        assert edited is False
+        assert adapter.edited == [("bubble_1", "the final answer\n\nmodel: x | 123 tok")]
+        assert adapter.sent == ["model: x | 123 tok"]
+
+    @pytest.mark.asyncio
+    async def test_footer_edit_exception_falls_back_to_trailing_send(self):
+        """edit_message raising (e.g. transient network error) must also fall
+        back to the trailing send rather than losing the footer entirely."""
+        adapter = self._FakeAdapter(raise_on_edit=True)
+        agent_result = {
+            "already_sent": True,
+            "live_thinking_final_post_id": "bubble_1",
+            "live_thinking_final_content": "the final answer",
+        }
+
+        edited = await self._deliver_trailing_footer("model: x | 123 tok", agent_result, adapter)
+
+        assert edited is False
+        assert adapter.edited == []
+        assert adapter.sent == ["model: x | 123 tok"]
+
+    @pytest.mark.asyncio
+    async def test_no_bubble_pending_footer_sent_inline(self):
+        """No live-thinking bubble tracked (true streaming, already_sent via
+        the stream path) — unchanged trailing-send behavior, regression guard."""
+        adapter = self._FakeAdapter()
+        agent_result = {"already_sent": True}  # no live_thinking_final_post_id
+
+        edited = await self._deliver_trailing_footer("model: x | 123 tok", agent_result, adapter)
+
+        assert edited is False
+        assert adapter.edited == []
+        assert adapter.sent == ["model: x | 123 tok"]
+
+
+class TestLiveThinkingSendThenDeletePinning:
+    """Pins the send-new-post-then-delete-bubble behaviour (41d2587f8) directly
+    against the production source of ``GatewayRunner._run_agent_inner``.
+
+    This is a structural/source pin rather than a black-box behavioural test
+    because the live-thinking finalize block is embedded ~200 lines deep in a
+    single giant async method with dozens of surrounding closures (streaming
+    consumer, plugin transform, progress-bubble cleanup) that would require an
+    enormous mock harness to exercise end-to-end. Reading the actual source
+    and asserting on exact markers/ordering is a legitimate, precise way to
+    pin behaviour that a wholesale revert of gateway/run.py will break: the
+    pre-fix commit (41d2587f8~1) edited the bubble in place and contains NONE
+    of these markers, so every assertion below fails against the old code.
+    """
+
+    @staticmethod
+    def _live_thinking_finalize_block():
+        import inspect
+        from gateway.run import GatewayRunner
+
+        src = inspect.getsource(GatewayRunner._run_agent_inner)
+        start_marker = "_live_thinking_adapter is not None\n            ):"
+        assert start_marker in src, "live-thinking finalize elif block not found in _run_agent_inner"
+        start = src.index(start_marker)
+        end_marker = "# Schedule deletion of tracked temporary progress bubbles"
+        assert end_marker in src, "post-delivery cleanup section not found in _run_agent_inner"
+        end = src.index(end_marker)
+        assert end > start, "cleanup section must appear after the live-thinking finalize block"
+        return src[start:end]
+
+    def test_final_answer_sent_as_new_post_not_edit(self):
+        """The final answer must go out via adapter.send() (a fresh post),
+        not adapter.edit_message() on the thinking bubble. The pre-fix code
+        (41d2587f8~1) calls edit_message() as its ONLY delivery mechanism and
+        has no `.send(` call in this block at all — this assertion fails
+        against it."""
+        block = self._live_thinking_finalize_block()
+        assert "_lt_send_res = await _live_thinking_adapter.send(" in block
+        # The send must carry the final answer text, not the bubble id.
+        send_call_start = block.index("_lt_send_res = await _live_thinking_adapter.send(")
+        send_call = block[send_call_start:send_call_start + 200]
+        assert "_final" in send_call
+
+    def test_old_bubble_deleted_after_new_post_send_then_delete_ordering(self):
+        """The new post id must be captured BEFORE the function reaches the
+        post-delivery cleanup section that deletes tracked bubble ids
+        (send-then-delete). The pre-fix code clears
+        `_live_thinking_post_ids` inside this same block so the cleanup
+        callback becomes a no-op — i.e. it deletes nothing. The fixed code
+        must NOT clear the list in the new-post-success path, so the
+        pre-existing cleanup callback actually deletes the old bubble."""
+        block = self._live_thinking_finalize_block()
+        assert "_lt_new_post_id = None" in block
+        new_post_assign_idx = block.index('_lt_candidate_id = getattr(_lt_send_res, "message_id", None)')
+        success_branch = block[new_post_assign_idx:]
+        # Isolate the success branch (`if _lt_new_post_id:`) up to the fallback `else:`.
+        if_idx = success_branch.index("if _lt_new_post_id:")
+        else_idx = success_branch.index("\n                else:")
+        success_only = success_branch[if_idx:else_idx]
+        assert "_live_thinking_post_ids.clear()" not in success_only, (
+            "the new-post-success branch must NOT clear _live_thinking_post_ids — "
+            "clearing it turns the post-delivery cleanup callback into a no-op, "
+            "which is the OLD (pre-41d2587f8) edit-in-place behaviour"
+        )
+
+    def test_never_delete_new_post_invariant(self):
+        """The deleted-bubble id set (snapshot) must never include the freshly
+        sent final post id — a hard invariant enforced by an explicit assert
+        in production code. The pre-fix source has no such invariant/assert
+        at all (it never juggles two distinct post ids)."""
+        block = self._live_thinking_finalize_block()
+        assert "_lt_bubble_ids_snapshot = list(_live_thinking_post_ids)" in block
+        assert "assert _lt_new_post_id not in _lt_bubble_ids_snapshot" in block
+        # The invariant must run for every candidate id considered, not just
+        # after the loop — the loop's own accept condition also excludes ids
+        # already in the snapshot.
+        assert 'str(_lt_candidate_id) not in _lt_bubble_ids_snapshot' in block
+
+    def test_fallback_edit_in_place_path_preserved(self):
+        """When the new-post send fails on all 3 attempts, the code must fall
+        back to the original edit-in-place behaviour (bubble replaced,
+        response marked already_sent, tracked ids cleared so cleanup is a
+        no-op) so the answer is never lost. This exercises the `else:`
+        branch that mirrors the old, pre-fix code path verbatim."""
+        block = self._live_thinking_finalize_block()
+        else_idx = block.index("\n                else:")
+        fallback = block[else_idx:]
+        assert "_lt_edit_res = await _live_thinking_adapter.edit_message(" in fallback
+        assert "_live_thinking_post_ids.clear()" in fallback
+        assert 'response["already_sent"] = True' in fallback
